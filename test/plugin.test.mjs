@@ -17,7 +17,7 @@
  * still run.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -45,6 +45,9 @@ const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const patchText = readFileSync(join(packageRoot, "cordis.patch.yml"), "utf8");
 const clientSource = readFileSync(join(packageRoot, "lib", "client.js"), "utf8");
+const GRANTS_FILE = "dsh-windows-mcp.session-grants.json";
+const guiCookie = "dsh-test-session=authorized";
+const guiConnection = { browserAuth: { isAuthenticated: (request) => request.headers?.cookie === guiCookie } };
 
 let yaml = null;
 try {
@@ -241,6 +244,7 @@ test("windows_mcp_doctor registers and produces a usable report", async () => {
   assert.match(output.report, /windows-mcp-bridge/);
   assert.match(output.report, /computer use\s+:/);
   assert.match(output.report, /lazy tools\s+:/);
+  assert.match(output.report, /scope\s+: per session.*dsh-windows-mcp\.session-grants\.json.*restored.*restart.*settings default/u);
   assert.match(output.report, /verdict {2,}:/);
 
   const blocks = definition.output.render({}, output);
@@ -303,7 +307,7 @@ test("the host registers the Computer Use state route and answers GET", async ()
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: (key) => (key === "tools" ? tools : undefined),
+          get: (key) => (key === "tools" ? tools : key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -347,10 +351,10 @@ test("the host registers the Computer Use state route and answers GET", async ()
   assert.equal(post.status, 200);
   assert.equal(JSON.parse(post.body).enabled, true);
   assert.equal(JSON.parse(post.body).sessionId, "session-1");
-  assert.ok(
-    !existsSync(join(home, "dsh-windows-mcp.state.json")),
-    "a grant is never written to disk: a file a model can write is not a place to keep it",
-  );
+  assert.deepEqual(JSON.parse(readFileSync(join(home, GRANTS_FILE), "utf8")), {
+    version: 1,
+    grants: { "session-1": true },
+  });
 
   const readBack = fakeResponse();
   route.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=session-1" }, readBack);
@@ -400,7 +404,7 @@ test("a mutation without the GUI session cookie is refused", async () => {
   const fresh = await import(`../lib/index.js?auth-route=${Date.now()}`);
 
   const routes = new Map();
-  const makeCtx = (authenticated) => ({
+  const makeCtx = (connection) => ({
     logger: { warn() {} },
     inject(services, callback) {
       if (services.includes("webServer")) {
@@ -409,7 +413,7 @@ test("a mutation without the GUI session cookie is refused", async () => {
           get: (key) => {
             if (key === "tools") return { schemas: () => [] };
             if (key === "webServer") return { protocol: "http:" };
-            if (key === "connection") return { browserAuth: { isAuthenticated: () => authenticated } };
+            if (key === "connection") return connection;
             return undefined;
           },
         });
@@ -419,7 +423,7 @@ test("a mutation without the GUI session cookie is refused", async () => {
     },
   });
 
-  fresh.apply(makeCtx(false));
+  fresh.apply(makeCtx(guiConnection));
   const route = routes.get("/dsh-windows-mcp/state");
   assert.ok(route, "the state route must be registered");
 
@@ -427,26 +431,37 @@ test("a mutation without the GUI session cookie is refused", async () => {
   route.handler({ method: "GET" }, read);
   assert.equal(read.status, 200, "reads stay open so the page can render before any decision");
 
-  const refused = fakeResponse();
-  route.handler(fakeRequest("POST", '{"enabled":true,"sessionId":"session-1"}'), refused);
-  assert.equal(refused.status, 401, "no cookie, no switch");
-  const refusal = JSON.parse(refused.body);
-  assert.match(refusal.error, /DSH window/u);
+  for (const cookie of [null, "dsh-test-session=invalid"]) {
+    const refused = fakeResponse();
+    route.handler(fakeRequest("POST", '{"enabled":true,"sessionId":"session-1"}', cookie), refused);
+    assert.equal(refused.status, 401, "no valid cookie, no switch");
+    assert.match(JSON.parse(refused.body).error, /DSH window/u);
+    assert.equal(existsSync(join(home, GRANTS_FILE)), false, "an unauthenticated request writes nothing");
+  }
   const afterRefusal = fakeResponse();
   route.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=session-1" }, afterRefusal);
   assert.equal(JSON.parse(afterRefusal.body).enabled, false, "a refused write grants nothing");
 
   const settingsRefused = fakeResponse();
-  routes.get("/dsh-windows-mcp/settings").handler(fakeRequest("POST", '{"settings":{}}'), settingsRefused);
+  routes.get("/dsh-windows-mcp/settings").handler(fakeRequest("POST", '{"settings":{}}', null), settingsRefused);
   assert.equal(settingsRefused.status, 401, "settings writes are gated too");
 
-  // Same routes, same body, now with the browser's cookie: allowed.
-  routes.clear();
-  fresh.apply(makeCtx(true));
   const accepted = fakeResponse();
-  routes.get("/dsh-windows-mcp/state").handler(fakeRequest("POST", '{"enabled":true,"sessionId":"session-1"}'), accepted);
+  route.handler(fakeRequest("POST", '{"enabled":true,"sessionId":"session-1"}'), accepted);
   assert.equal(accepted.status, 200);
   assert.equal(JSON.parse(accepted.body).enabled, true);
+  const saved = readFileSync(join(home, GRANTS_FILE), "utf8");
+
+  routes.clear();
+  fresh.apply(makeCtx(undefined));
+  const unauthenticated = routes.get("/dsh-windows-mcp/state");
+  const refused = fakeResponse();
+  unauthenticated.handler(fakeRequest("POST", '{"enabled":false,"sessionId":"session-1"}', null), refused);
+  assert.equal(refused.status, 401, "a host without the verifier cannot accept grant changes");
+  assert.equal(readFileSync(join(home, GRANTS_FILE), "utf8"), saved);
+  const unchanged = fakeResponse();
+  unauthenticated.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=session-1" }, unchanged);
+  assert.equal(JSON.parse(unchanged.body).enabled, true);
 });
 
 test("lazy tools reveal the desktop capabilities only on demand", async () => {
@@ -500,7 +515,7 @@ test("lazy tools reveal the desktop capabilities only on demand", async () => {
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: () => undefined,
+          get: (key) => (key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -636,7 +651,7 @@ test("a registry without schemas() still hides the bridged tools", async () => {
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: () => undefined,
+          get: (key) => (key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -750,7 +765,7 @@ test("the Computer Use switch truly hides the bridged tools and refuses them", a
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: (key) => (key === "tools" ? tools : undefined),
+          get: (key) => (key === "tools" ? tools : key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -802,9 +817,9 @@ test("the Computer Use switch truly hides the bridged tools and refuses them", a
  *   host's `sessions` service so the plugin can walk a subagent's lineage.
  */
 async function sessionHarness(tag, options = {}) {
-  const home = mkdtempSync(join(tmpdir(), `dsh-windows-mcp-${tag}-`));
-  process.env.DSH_HOME = home;
-  const fresh = await import(`../lib/index.js?${tag}=${Date.now()}`);
+  const home = options.home ?? mkdtempSync(join(tmpdir(), `dsh-windows-mcp-${tag}-`));
+  if (options.home === undefined) writeSettings({ plugin: { autoCheckUpdates: false } }, home);
+  const fresh = options.module ?? await import(`../lib/index.js?${tag}`);
 
   const routes = new Map();
   const events = new Map();
@@ -831,25 +846,33 @@ async function sessionHarness(tag, options = {}) {
     },
   });
 
-  fresh.apply({
-    logger: { warn() {} },
-    get(key) {
-      if (key === "sessions") return sessions === null ? undefined : { get: (id) => sessions.get(id) };
-      if (key === "tools") return tools;
-      return undefined;
-    },
-    on(event, listener) { events.set(event, listener); },
-    inject(services, callback) {
-      if (services.includes("webServer")) {
-        callback({
-          webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: (key) => (key === "tools" ? tools : undefined),
-        });
-        return;
-      }
-      callback({ tools });
-    },
-  });
+  const warnings = [];
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    fresh.apply({
+      logger: { warn(message) { warnings.push(message); } },
+      get(key) {
+        if (key === "sessions") return sessions === null ? undefined : { get: (id) => sessions.get(id) };
+        if (key === "tools") return tools;
+        return undefined;
+      },
+      on(event, listener) { events.set(event, listener); },
+      inject(services, callback) {
+        if (services.includes("webServer")) {
+          callback({
+            webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
+            get: (key) => (key === "tools" ? tools : key === "connection" ? guiConnection : undefined),
+          });
+          return;
+        }
+        callback(services.length === 0 ? { effect() {} } : { tools });
+      },
+    });
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+  }
 
   const route = routes.get("/dsh-windows-mcp/state");
   assert.ok(route, "the state route must be registered");
@@ -874,7 +897,7 @@ async function sessionHarness(tag, options = {}) {
     return JSON.parse(response.body);
   };
 
-  return { home, fresh, routes, events, restricted, tools, agentFor, read, write, created, saveSettings, state };
+  return { home, fresh, routes, events, restricted, tools, agentFor, read, write, created, saveSettings, state, warnings };
 }
 
 test("the Computer Use switch belongs to one conversation, not to the host", async () => {
@@ -1025,6 +1048,107 @@ test("a subagent inherits its parent's grant, a forked conversation does not", a
   assert.equal(read("parent").enabled, true, "the parent's own switch is untouched");
 });
 
+test("explicit Computer Use grants survive restart and a new child uses its parent's restored decision", async () => {
+  const first = await sessionHarness("persist-grants-before");
+  const file = join(first.home, GRANTS_FILE);
+  assert.equal(first.read("unseen").enabled, false);
+  assert.equal(existsSync(file), false, "loading and reading never save a default");
+  first.write("on", true);
+  first.write("off", false);
+
+  const sessions = new Map([
+    ["on", { id: "on", header: { id: "on" } }],
+    ["off", { id: "off", header: { id: "off" } }],
+    ["child", { id: "child", header: { id: "child", origin: "subagent", parentSession: "on" } }],
+    ["child-off", { id: "child-off", header: { id: "child-off", origin: "subagent", parentSession: "off" } }],
+  ]);
+  for (const defaultGrant of [false, true]) {
+    writeSettings({ plugin: { autoCheckUpdates: false, defaultGrant } }, first.home);
+    const restarted = await sessionHarness(`persist-grants-${defaultGrant}`, { home: first.home, sessions });
+    const click = "mcp__windows__Click";
+    const child = restarted.agentFor("child", sessions.get("child").header);
+    restarted.created(child);
+    assert.deepEqual(restarted.restricted.get("child"), ["mcp__windows__Screenshot", click], "the first agent event sees the restored parent grant");
+    assert.match(restarted.state.guard({ name: click, agent: child }), /hidden to save context/u);
+    assert.match(restarted.state.guard({ name: click, agent: restarted.agentFor("child-off", sessions.get("child-off").header) }), /switched off/u);
+    assert.equal(restarted.read("on").enabled, true);
+    assert.equal(restarted.read("off").enabled, false);
+    assert.equal(restarted.read("unseen").enabled, defaultGrant);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { version: 1, grants: { on: true, off: false } });
+});
+
+test("reapplying the same plugin reloads grants and isolates DSH homes", async () => {
+  const original = await sessionHarness("persist-grants-reload");
+  original.write("original", true);
+  const isolated = await sessionHarness("persist-grants-other-home", { module: original.fresh });
+  assert.equal(isolated.read("original").enabled, false);
+  isolated.write("other", true);
+  assert.equal(original.read("original").enabled, true);
+  assert.equal(original.read("other").enabled, false);
+  const file = join(original.home, GRANTS_FILE);
+  writeFileSync(file, '{"version":1,"grants":{"original":false}}');
+  const reenabled = await sessionHarness("same-module", { home: original.home, module: original.fresh });
+  assert.equal(reenabled.read("original").enabled, false);
+  assert.equal(reenabled.read("other").enabled, false);
+  assert.equal(isolated.read("other").enabled, true);
+});
+
+test("grant loading ignores corrupt files and invalid entries", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-corrupt-"));
+  writeSettings({ plugin: { autoCheckUpdates: false } }, home);
+  const file = join(home, GRANTS_FILE);
+  for (const [index, contents] of ['{"version":', 'true', '{"version":1,"grants":[true]}', '{"version":2,"grants":{"on":true}}'].entries()) {
+    writeFileSync(file, contents);
+    const started = await sessionHarness(`persist-invalid-${index}`, { home });
+    assert.equal(started.read("on").enabled, false);
+    assert.equal(started.read("0").enabled, false, "an array is not a grant dictionary");
+    assert.equal(readFileSync(file, "utf8"), contents, "startup does not rewrite an invalid file");
+  }
+  const longId = "a".repeat(128);
+  writeFileSync(file, JSON.stringify({ version: 1, grants: { "": true, [`${longId}x`]: true, on: true, string: "true", array: [true], [`__proto__`]: true } }));
+  const started = await sessionHarness("persist-invalid-entries", { home });
+  assert.equal(started.read("on").enabled, true);
+  assert.equal(started.read("__proto__").enabled, true);
+  assert.equal(started.read(longId).enabled, false);
+  assert.equal(started.read("string").enabled, false);
+  assert.equal(started.read("array").enabled, false);
+  started.write("written", false);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { version: 1, grants: { on: true, ["__proto__"]: true, written: false } });
+});
+
+test("the last 256 grant writes remain ordered across restart", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-lru-"));
+  writeSettings({ plugin: { autoCheckUpdates: false } }, home);
+  const file = join(home, GRANTS_FILE);
+  const older = Array.from({ length: 256 }, (_, index) => `"old-${index}":true`);
+  writeFileSync(file, `{"version":1,"grants":{${older.join(",")},"2":true}}`);
+  const started = await sessionHarness("persist-lru-before", { home });
+  assert.equal(started.read("old-0").enabled, false, "loading also trims oversized stores");
+  started.write("old-1", false); // Refreshes its place in the write order.
+  started.write("1", true);
+  assert.equal(started.read("old-2").enabled, false);
+  assert.equal(Object.keys(JSON.parse(readFileSync(file, "utf8")).grants).length, 256);
+
+  const restarted = await sessionHarness("persist-lru-after", { home });
+  restarted.write("new", true);
+  const saved = JSON.parse(readFileSync(file, "utf8")).grants;
+  assert.equal(Object.keys(saved).length, 256);
+  assert.equal(saved["old-3"], undefined, "the next eviction uses the pre-restart order");
+  assert.equal(saved["old-1"], false);
+  assert.equal(saved["1"], true, "numeric-looking session IDs preserve their recency");
+  assert.equal(saved["2"], true);
+});
+
+test("a grant write failure warns and keeps the live decision without leaving a temp file", async () => {
+  const started = await sessionHarness("persist-write-failure");
+  mkdirSync(join(started.home, GRANTS_FILE)); // Forces a failure at rename.
+  assert.equal(started.write("live-only", true).enabled, true);
+  assert.equal(started.read("live-only").enabled, true);
+  assert.equal(started.warnings.filter((warning) => /could not persist.*Computer Use/u.test(warning)).length, 1);
+  assert.ok(!readdirSync(started.home).some((name) => name.endsWith(".tmp")));
+});
+
 test("the tool gate hands the step waterfall back and never recurses", async () => {
   const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-waterfall-"));
   process.env.DSH_HOME = home;
@@ -1071,7 +1195,7 @@ test("the tool gate hands the step waterfall back and never recurses", async () 
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: (key) => (key === "tools" ? tools : key === "agents" ? { list: () => [agent] } : undefined),
+          get: (key) => (key === "tools" ? tools : key === "agents" ? { list: () => [agent] } : key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -1540,7 +1664,7 @@ test("client bundle registers the settings page with brand links in its header",
   assert.equal(exportsObject.__internals.SETTINGS_SLOT, "settings.section");
   assert.equal(exportsObject.__internals.SETTINGS_NAV_ICON_SLOT, "settings.section.icon");
   assert.equal(exportsObject.__internals.SETTINGS_PATH, "/dsh-windows-mcp/settings");
-  assert.equal(exportsObject.__internals.REPO_URL, "https://github.com/helloHub1212/dsh-windows-mcp");
+  assert.equal(exportsObject.__internals.REPO_URL, manifest.repository.url.replace(/^git\+|\.git$/gu, ""));
   assert.equal(exportsObject.__internals.NPM_URL, "https://www.npmjs.com/package/dsh-windows-mcp");
   assert.equal(
     exportsObject.__internals.UPSTREAM_UIA_ISSUE,
@@ -1655,7 +1779,7 @@ test("the settings payload carries the values behind Restore defaults", async ()
       if (services.includes("webServer")) {
         callback({
           webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
-          get: () => undefined,
+          get: (key) => (key === "connection" ? guiConnection : undefined),
         });
         return;
       }
@@ -2156,9 +2280,10 @@ function fakeResponse() {
  * request object exists, so each subscription delivers its event immediately —
  * `data` first, then `end` — which is the order a real body arrives in.
  */
-function fakeRequest(method, body) {
+function fakeRequest(method, body, cookie = guiCookie) {
   const request = {
     method,
+    headers: cookie === null ? {} : { cookie },
     on(event, callback) {
       if (event === "data" && body !== undefined) callback(Buffer.from(body));
       if (event === "end") callback();
@@ -2189,7 +2314,7 @@ test("the host releases its routes when the plugin fiber is disposed", async () 
       if (services.includes("webServer")) {
         callback({
           effect,
-          get: (key) => (key === "tools" ? tools : undefined),
+          get: (key) => (key === "tools" ? tools : key === "connection" ? guiConnection : undefined),
           webServer: {
             register(route) {
               if (routes.has(route.path)) throw new Error(`webserver: duplicate exact route "${route.path}"`);

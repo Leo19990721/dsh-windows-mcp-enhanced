@@ -1,19 +1,13 @@
 # dsh-windows-mcp
 
-[English](https://github.com/helloHub1212/dsh-windows-mcp/blob/main/README.md) · **中文**
+[English](README.md) · **中文**
 
-[![npm version](https://img.shields.io/npm/v/dsh-windows-mcp.svg)](https://www.npmjs.com/package/dsh-windows-mcp)
-[![npm downloads](https://img.shields.io/npm/dw/dsh-windows-mcp.svg)](https://www.npmjs.com/package/dsh-windows-mcp)
-[![license](https://img.shields.io/npm/l/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/blob/main/LICENSE)
-[![node](https://img.shields.io/node/v/dsh-windows-mcp.svg)](https://nodejs.org)
-[![DeepSeek Harness](https://img.shields.io/badge/DSH-plugin-4D6BFE)](https://github.com/sandbaseai/deepseek-harness-handbook)
-[![platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![CI](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/actions/workflows/ci.yml/badge.svg)](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Leo19990721/dsh-windows-mcp-enhanced.svg)](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases)
+[![MIT 许可](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Windows](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 
-[![CI](https://github.com/helloHub1212/dsh-windows-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/helloHub1212/dsh-windows-mcp/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/releases)
-[![issues](https://img.shields.io/github/issues/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/issues)
-[![last commit](https://img.shields.io/github/last-commit/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/commits/main)
-[![stars](https://img.shields.io/github/stars/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/stargazers)
+本版基于 [helloHub1212/dsh-windows-mcp](https://github.com/helloHub1212/dsh-windows-mcp)（MIT）。
 
 **给 [DeepSeek Harness](https://github.com/sandbaseai/deepseek-harness-handbook) 接上 Windows 桌面自动化** —— 让 DSH 的 agent 能"看见"你的屏幕并操作你的电脑。
 
@@ -53,9 +47,9 @@ DSH agent
 
 插件页还会多出一个 **精选插件** 标签页（来自社区 [dsh-featured](https://github.com/skillpie/dsh-plugins/tree/main/dsh-plugins-plugin) 的接入）：一个社区精选 DSH 插件的推荐入口，可一键安装完整版 `dsh-featured`。接入只提供入口——插件能否进入精选列表由 [skillpie.cn](https://skillpie.cn) 的收录流程决定，与接入本身无关。
 
-输入框工具行里还会多出一颗 **AI 控制电脑** 胶囊（就在"访问模式"旁边）：显示当前真正注册了几个桌面工具，而**开关只属于它所在的那个会话**——在 A 会话点亮不会给 B 会话授权，关掉 A 也不会让正在干活的 B 忽然失明。授权不落盘：换会话、换窗口或重启 DSH 都要重新点亮（想让新会话直接带授权，在 **设置 → 桌面控制 → 工具暴露 → 新会话默认授权** 里勾上，药丸仍按会话覆盖）。它默认是**关闭**的——全新安装不会把桌面交给 agent，直到你亲手点亮这颗胶囊。
+输入框「访问模式」旁边的 **AI 控制电脑** 按会话记住你明确打开或关闭的状态，DSH 重启后自动恢复。会话及其上级会话都没有设置过时，才使用 **设置 → 桌面控制 → 工具暴露 → 新会话默认授权**，出厂默认关闭。
 
-关掉它是一道硬约束，不是提示：桥本身照常运行，但在那个会话里，从下一步开始每个 `mcp__windows__*` 工具都会从模型的工具表里消失；模型即便仍然报得出名字，调用也会在分发时被拒绝，无需重启。作用范围是该会话及其子智能体——子智能体继承父会话的授权，fork 出来的新会话则从关闭开始。重新打开后立即恢复；`windows_mcp_doctor` 报告的是**当前会话**的开关状态。
+关闭开关后，本会话的 `mcp__windows__*` 工具从下一步起对模型隐藏，调用会立即被拒绝。子智能体优先用自己的选择，否则继承最近的上级会话选择。分叉的新会话从全局默认起步。`windows_mcp_doctor` 显示**当前会话**的开关状态。
 
 > **已实测**：Windows 11 + DSH 桌面版 0.2.0-rc.2 下，桥那侧的服务公布 **18 个工具**
 > （上游 21 个减去这里排除的 3 个），启动后约 1.5 秒就绪；每个工具都以
@@ -88,14 +82,12 @@ default-index = "https://mirrors.aliyun.com/pypi/simple"
 
 ## 安装
 
-1. 打开 **DSH 桌面版 → 设置 → 插件**。
-2. 添加本 bundle，目标可以是包名、仓库地址（`github:helloHub1212/dsh-windows-mcp`）或本仓库的本地目录。
-3. **重启 DSH**，让新的补丁层在启动时合成。
+从 [Releases](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/latest) 下载 `.tgz`，在 **DSH 桌面版 → 设置 → 插件** 添加。包名仍为 `dsh-windows-mcp`，可覆盖已有安装并保留工具链和桥接配置。如 DSH 提示重启，按提示操作。
 
-非 Electron 的 profile 也可以用 CLI 完成同样的事：
+非 Electron 的 profile 可以用 CLI 添加：
 
 ```powershell
-dsh plugin --profile <profile> add github:helloHub1212/dsh-windows-mcp
+dsh plugin --profile <profile> add <path-to-tgz>
 ```
 
 > Electron 独占 `desktop` profile，CLI 对它**任何**命令都会被拒绝（连只读 dump 也不行）。`desktop` 请走图形界面。
@@ -265,9 +257,9 @@ Windows-MCP 也能作为后台服务运行。上游的 `windows-mcp install` 会
 - **子进程环境会清密。** 桥启动 MCP 子进程时会先做环境清洗：名字匹配 `KEY|PASSWORD|SECRET|TOKEN` 的变量、以及**所有 `DSH_*`** 变量都会被删掉，然后才合并配置里的 `env`。所以凭据必须显式写进该行的 `env`，不能指望继承。
 - **本插件不发送遥测。** 上游自己的 PostHog 上报已在默认配置里显式关闭。
 - **远程提供不是隐藏默认值。** 若你切到 HTTP，上游会强制 loopback 主机过滤，非 loopback 且无鉴权时拒绝启动。
-- **开关只由窗口决定，不由网络决定。** 所有写操作路由（`/state`、`/prepare`、`/prepare/cancel`、`/bridge`、`/update`、`/settings`）都要求浏览器在启动 token 兑换时拿到的**签名会话 cookie**，没有就返回 `401`。脚本、`curl`、或拿得到 shell 的模型都无法给自己打开桌面控制。读请求保持开放，页面才能先渲染再决策。
-- **无法校验 cookie 时插件会明说。** 没有挂载 `connection` 服务的组合（headless 宿主、Electron `file://`）无法鉴权，此时 `/state` 会报告 `"gate": {"cookie": "unobservable"}`——这种情况下**不要**用非 loopback 的 `--host` 暴露 web 服务器。
-- **授权不落盘，但默认值在设置里。** Computer Use 的开关只存在宿主进程内存里、按会话记账，重启即清零：没有任何文件记录"哪个会话已授权"，所以也没有"写个文件就预授权某个会话"的路径（旧版的 `dsh-windows-mcp.state.json` 已不再读取）。留在磁盘上的只剩机器写入的补丁块与 `dsh-windows-mcp.settings.json`；能写它们的 agent 仍能改变插件**启动时**的行为——例如把 `defaultGrant` 改成开，让此后每个没动过开关的会话都拿到桌面。cookie 鉴权关的是 HTTP 这条路，不是文件系统信任。介意的话，把桌面放到 agent 无法写入的账户下运行，或不要同时把 shell 权限和桌面控制交给同一个模型。
+- **切换开关需要 DSH 窗口的签名 Cookie。** `POST /dsh-windows-mcp/state` 无法通过验证时返回 `401`。读请求仍可用；宿主不提供浏览器验证时，`/state` 会报告 `"gate": {"cookie": "unobservable"}`，开关仅供读取。这种组合下，请让 Web 服务只监听回环地址。
+- 宿主提供浏览器验证时，其他管理路由也会校验 Cookie。
+- **DSH 状态目录属于本地信任范围。** 最近更新的 256 条会话选择保存在 `dsh-windows-mcp.session-grants.json`，和 `dsh-windows-mcp.settings.json` 位于同一目录。更早被淘汰的选择回到继承规则或全局默认。有权写入该目录的智能体可以改变重启时恢复的状态；不希望智能体有此权限时，将此目录放在它的可写范围之外。
 
 ## 原理
 

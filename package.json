@@ -1,6 +1,6 @@
 {
   "name": "dsh-windows-mcp",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "description": "Windows desktop automation for DeepSeek Harness — plugs CursorTouch/Windows-MCP (screenshot, UI automation, input, clipboard, processes, registry) into DSH through the official MCP client bridge.",
   "license": "MIT",
   "author": "dsh-windows-mcp contributors",
@@ -50,12 +50,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/helloHub1212/dsh-windows-mcp.git"
+    "url": "git+https://github.com/Leo19990721/dsh-windows-mcp-enhanced.git"
   },
   "bugs": {
-    "url": "https://github.com/helloHub1212/dsh-windows-mcp/issues"
+    "url": "https://github.com/Leo19990721/dsh-windows-mcp-enhanced/issues"
   },
-  "homepage": "https://github.com/helloHub1212/dsh-windows-mcp#readme",
+  "homepage": "https://github.com/Leo19990721/dsh-windows-mcp-enhanced#readme",
   "devDependencies": {
     "js-yaml": "^4.1.0"
   }

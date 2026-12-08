@@ -1,19 +1,13 @@
 # dsh-windows-mcp
 
-**English** · [中文](https://github.com/helloHub1212/dsh-windows-mcp/blob/main/README.zh.md)
+**English** · [中文](README.zh.md)
 
-[![npm version](https://img.shields.io/npm/v/dsh-windows-mcp.svg)](https://www.npmjs.com/package/dsh-windows-mcp)
-[![npm downloads](https://img.shields.io/npm/dw/dsh-windows-mcp.svg)](https://www.npmjs.com/package/dsh-windows-mcp)
-[![license](https://img.shields.io/npm/l/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/blob/main/LICENSE)
-[![node](https://img.shields.io/node/v/dsh-windows-mcp.svg)](https://nodejs.org)
-[![DeepSeek Harness](https://img.shields.io/badge/DSH-plugin-4D6BFE)](https://github.com/sandbaseai/deepseek-harness-handbook)
-[![platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![CI](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/actions/workflows/ci.yml/badge.svg)](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Leo19990721/dsh-windows-mcp-enhanced.svg)](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Windows](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 
-[![CI](https://github.com/helloHub1212/dsh-windows-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/helloHub1212/dsh-windows-mcp/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/releases)
-[![issues](https://img.shields.io/github/issues/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/issues)
-[![last commit](https://img.shields.io/github/last-commit/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/commits/main)
-[![stars](https://img.shields.io/github/stars/helloHub1212/dsh-windows-mcp.svg)](https://github.com/helloHub1212/dsh-windows-mcp/stargazers)
+Based on [helloHub1212/dsh-windows-mcp](https://github.com/helloHub1212/dsh-windows-mcp) (MIT).
 
 **Windows desktop automation for [DeepSeek Harness](https://github.com/sandbaseai/deepseek-harness-handbook)** — lets the DSH agent see your screen and drive your PC.
 
@@ -53,9 +47,9 @@ Plus one tool of its own, `windows_mcp_doctor`, which explains what is wrong whe
 
 The Plugins page also gains a **Featured plugins** tab (provided by the community [dsh-featured](https://github.com/skillpie/dsh-plugins/tree/main/dsh-plugins-plugin) integration): an entry point that recommends community-featured DSH plugins and can install the full `dsh-featured` plugin in one click. This integration only provides the entry — whether a plugin appears in the featured list is decided by the [skillpie.cn](https://skillpie.cn) curation process, not by the integration itself.
 
-The composer also gains a **Computer Use** pill, next to the permission control: it shows how many desktop tools are actually registered, and the switch belongs to **the session it is drawn in** — granting it in one chat never hands the desktop to another, and revoking it in one never blinds a second chat that is mid-task. Nothing is persisted: a new session, another window or a restart starts blind (to make new sessions start granted, tick **Grant new sessions by default** under Settings → Desktop → Tool exposure; the pill still overrides it per conversation). It starts **off** — a fresh install never hands the agent your desktop until you switch the pill on yourself.
+The **Computer Use** switch sits next to the permission control in the composer. DSH restores each session’s explicit ON or OFF choice after restarting. If neither the session nor any of its subagent ancestors has made a choice, it follows **Grant new sessions by default** under Settings → Desktop → Tool exposure. That default ships off.
 
-Switching it off is a hard switch, not a hint. The bridge keeps running, but in that session every `mcp__windows__*` tool leaves the tool list the model sees from the next step on, and a call that still names one is refused at dispatch — live, with no restart. The scope is that session and the subagents it spawns: a subagent inherits its parent's grant, while a forked chat starts blind. Switch it back on and they return immediately; `windows_mcp_doctor` reports the switch for **the current session**.
+Turning the switch off immediately hides every `mcp__windows__*` tool from that session and denies it at dispatch. A subagent inherits the nearest explicit choice unless it has its own. A forked chat follows the global default until it makes a choice. `windows_mcp_doctor` reports the switch for **the current session**.
 
 > **Verified:** Windows 11 + DSH Desktop 0.2.0-rc.2 — the bridged server advertises
 > **18 tools** (the 21 upstream tools minus the three excluded here) and is ready
@@ -95,16 +89,12 @@ default-index = "https://mirrors.aliyun.com/pypi/simple"
 
 ## Install
 
-The plugin is a normal DSH bundle. Install it with DSH's own plugin manager:
+Download the `.tgz` from [Releases](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/latest), then add it in **DSH Desktop → Settings → Plugins**. The package name stays `dsh-windows-mcp`, so you can install it over the existing bundle and keep your toolchain and bridge configuration. Follow DSH’s prompt if it asks for a restart.
 
-1. Open **DSH Desktop → Settings → Plugins**.
-2. Add the bundle, pointing at either the published package name, the repository (`github:helloHub1212/dsh-windows-mcp`), or a local checkout of this repo.
-3. **Restart DSH** so the new patch layer is composed at startup.
-
-For non-Electron profiles the CLI does the same thing:
+For a non-Electron profile:
 
 ```powershell
-dsh plugin --profile <profile> add github:helloHub1212/dsh-windows-mcp
+dsh plugin --profile <profile> add <path-to-tgz>
 ```
 
 > The Electron app owns the `desktop` profile; the CLI refuses every command against it, including read-only ones. Use the GUI for `desktop`.
@@ -306,27 +296,18 @@ What the design does and does not do:
 - **Remote serving is upstream's problem, not a hidden default.** If you switch
   to HTTP, upstream enforces loopback host filtering and refuses to start on a
   non-loopback address without an auth key.
-- **Switch flips are a window decision, not a network one.** Every mutating
-  route (`/state`, `/prepare`, `/prepare/cancel`, `/bridge`, `/update`,
-  `/settings`) requires the signed session cookie the DSH window receives during
-  the launch-token exchange; without it the request is refused with `401`. A
-  script, `curl`, or a model with shell access cannot turn desktop control on for
-  itself. Reads stay open so pages can render before anything is decided.
-- **When the cookie cannot be checked, the plugin says so.** A composition that
-  mounts no `connection` service (headless hosts, Electron `file://`) cannot be
-  authenticated; `/state` then reports `"gate": {"cookie": "unobservable"}`. In
-  that case do not expose the web server on a non-loopback `--host`.
-- **Grants never reach the disk — the default does.** The Computer Use switch
-  lives in the host's memory, keyed by session, and clears on restart: no file
-  records that a conversation was granted, so there is no "write a file, arrive
-  pre-authorized" path either (the old `dsh-windows-mcp.state.json` is no longer
-  read). What is left on disk is the machine-written patch block and
-  `dsh-windows-mcp.settings.json`; an agent that can write those can still change
-  how the plugin *boots* — flipping `defaultGrant` on there hands the desktop to
-  every conversation that never touched the pill. The cookie gate closes the HTTP
-  path, not filesystem trust. If that matters to you, run the desktop on an
-  account the agent cannot write to, or do not grant shell access and desktop
-  control to the same model.
+- **Computer Use changes require the DSH window’s signed browser cookie.**
+  `POST /dsh-windows-mcp/state` returns `401` if the cookie cannot be verified.
+  Reads stay available. If the host has no browser verifier, `/state` reports
+  `"gate": {"cookie": "unobservable"}` and the switch is read-only. Keep the web
+  server on loopback in that composition.
+- When the host provides a browser verifier, the other management routes also check the cookie.
+- **The DSH state directory is trusted local storage.** The last 256 explicitly
+  updated session choices are stored in `dsh-windows-mcp.session-grants.json`
+  alongside `dsh-windows-mcp.settings.json`. Choices that leave this history
+  fall back to inheritance or the settings default. An agent with write access
+  to that directory can change what DSH restores on restart. Keep the directory
+  outside the agent’s write scope if it should not be able to make that choice.
 
 ## How it works
 

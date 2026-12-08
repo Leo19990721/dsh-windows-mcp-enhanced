@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.21] - 2026-12-08
+
+### Fixed
+
+- Computer Use restores each session’s explicit ON or OFF choice after DSH restarts.
+  Subagents inherit the nearest explicit decision; otherwise the global default applies.
+  Only authenticated browser requests can save a choice. Bridge and Python setup stay in place.
+
 ## [0.2.20] - 2026-12-07
 
 ### Fixed

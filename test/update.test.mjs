@@ -572,7 +572,7 @@ test("uv installs run with the mirror-safe environment and the managed tool dir"
   assert.equal(withDir.UV_CONCURRENT_DOWNLOADS, "4", "mirrors rate-limit the default of eight");
   assert.equal(withDir.UV_HTTP_TIMEOUT, "600");
   assert.equal(withDir.UV_HTTP_RETRIES, "3");
-  assert.equal(uvInstallEnvironment().UV_TOOL_DIR, undefined, "the global install keeps the default tool dir");
+  assert.equal(uvInstallEnvironment().UV_TOOL_DIR, process.env.UV_TOOL_DIR, "the global install keeps the host's tool directory setting");
 });
 
 test("spawnUvInstall passes the chosen mirror, the interpreter cap and streams output", async () => {

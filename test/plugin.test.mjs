@@ -824,12 +824,13 @@ async function sessionHarness(tag, options = {}) {
   const routes = new Map();
   const events = new Map();
   const restricted = new Map();
+  const registered = [];
   const state = { guard: null };
-  const sessions = options.sessions ?? null;
+  const resolveSessions = () => (typeof options.getSessions === "function" ? options.getSessions() : options.sessions ?? null);
   const catalog = [["mcp__windows__Screenshot", {}], ["mcp__windows__Click", {}], ["windows_desktop", {}], ["bash", {}]];
   const tools = {
-    schemas: () => catalog,
-    register() { return () => {}; },
+    ...(options.exposeSchemas === false ? {} : { schemas: () => catalog }),
+    register(definition) { registered.push(definition); return () => {}; },
     guard(candidate) { state.guard = candidate; return () => {}; },
   };
   const agentFor = (id, header = { id }) => ({
@@ -853,7 +854,10 @@ async function sessionHarness(tag, options = {}) {
     fresh.apply({
       logger: { warn(message) { warnings.push(message); } },
       get(key) {
-        if (key === "sessions") return sessions === null ? undefined : { get: (id) => sessions.get(id) };
+        if (key === "sessions") {
+          const current = resolveSessions();
+          return current === null || current === undefined ? undefined : { get: (id) => current.get(id) };
+        }
         if (key === "tools") return tools;
         return undefined;
       },
@@ -897,7 +901,7 @@ async function sessionHarness(tag, options = {}) {
     return JSON.parse(response.body);
   };
 
-  return { home, fresh, routes, events, restricted, tools, agentFor, read, write, created, saveSettings, state, warnings };
+  return { home, fresh, routes, events, restricted, registered, tools, agentFor, read, write, created, saveSettings, state, warnings };
 }
 
 test("the Computer Use switch belongs to one conversation, not to the host", async () => {
@@ -1046,6 +1050,364 @@ test("a subagent inherits its parent's grant, a forked conversation does not", a
     "an explicit revocation on the child overrides the inherited grant",
   );
   assert.equal(read("parent").enabled, true, "the parent's own switch is untouched");
+});
+
+test("a subagent inherits its ancestor grant even when the sessions service mounts after apply()", async () => {
+  // Without `inject: ["sessions"]`, the plugin can apply before the host mounts
+  // the `sessions` store. `sessionLookup` must read `ctx.get("sessions")`
+  // dynamically on each lookup instead of caching `null` forever at boot.
+  let sessions = null;
+  const harness = await sessionHarness("delayed-sessions", { getSessions: () => sessions });
+  const { read, write, created, restricted, registered, state } = harness;
+
+  write("grandparent", true);
+
+  // Mount `sessions` only after apply() has already completed.
+  sessions = new Map([
+    ["grandparent", { id: "grandparent", header: { id: "grandparent" } }],
+    ["parent", { id: "parent", header: { id: "parent", origin: "subagent", parentSession: "grandparent" } }],
+    ["grandchild", { id: "grandchild", header: { id: "grandchild", origin: "subagent", parentSession: "parent" } }],
+    ["fork", { id: "fork", header: { id: "fork", parentSession: "grandparent" } }],
+  ]);
+
+  const grandchild = harness.agentFor("grandchild", sessions.get("grandchild").header);
+  const fork = harness.agentFor("fork", sessions.get("fork").header);
+
+  // Two-hop lineage (grandchild → parent → grandparent) proves `sessions.get`
+  // is resolved live after mounting rather than relying only on the direct header.
+  assert.equal(read("grandchild").enabled, true, "the state route walks the late-mounted sessions store");
+  assert.equal(read("fork").enabled, false, "a non-subagent fork stays blind");
+
+  created(grandchild);
+  created(fork);
+  assert.deepEqual(
+    restricted.get("grandchild"),
+    ["mcp__windows__Screenshot", "mcp__windows__Click"],
+    "the tool gate exposes windows_desktop to the nested subagent",
+  );
+  assert.deepEqual(
+    restricted.get("fork"),
+    ["mcp__windows__Screenshot", "mcp__windows__Click", "windows_desktop"],
+    "the forked session stays fully hidden",
+  );
+  assert.match(state.guard({ name: "mcp__windows__Click", agent: grandchild }) ?? "", /hidden to save context/u);
+  assert.match(state.guard({ name: "mcp__windows__Click", agent: fork }) ?? "", /switched off for this session/u);
+
+  const reveal = registered.find((definition) => definition.name === "windows_desktop");
+  assert.ok(reveal, "the reveal entry is registered");
+  const revealed = reveal.execute({}, { agent: grandchild });
+  assert.deepEqual([...revealed.revealed].sort(), ["mcp__windows__Click", "mcp__windows__Screenshot"]);
+  assert.equal(restricted.has("grandchild"), false, "revealing unlocks the bridged tools for the nested subagent");
+
+  const doctor = registered.find((definition) => definition.name === "windows_mcp_doctor");
+  assert.ok(doctor, "the doctor is registered");
+  const report = await doctor.execute({}, { agent: grandchild });
+  assert.match(report.report, /computer use\s+: ON for this session/u);
+});
+
+test("a cold-restored subagent inherits its offline direct parent's persisted grant and survives lineage cycles", async () => {
+  const first = await sessionHarness("cold-restore-before");
+  first.write("parent-on", true);
+  first.write("parent-off", false);
+
+  // After a restart, the subagent session is loaded while its direct parent is
+  // NOT resident in the `sessions` store (lookup(parentId) returns null).
+  const loadedOnlyChildren = new Map([
+    ["child-on", { id: "child-on", header: { id: "child-on", origin: "subagent", parentSession: "parent-on" } }],
+    ["child-off", { id: "child-off", header: { id: "child-off", origin: "subagent", parentSession: "parent-off" } }],
+    ["fork-on", { id: "fork-on", header: { id: "fork-on", parentSession: "parent-on" } }],
+    ["cycle-a", { id: "cycle-a", header: { id: "cycle-a", origin: "subagent", parentSession: "cycle-b" } }],
+    ["cycle-b", { id: "cycle-b", header: { id: "cycle-b", origin: "subagent", parentSession: "cycle-a" } }],
+    ["self-cycle", { id: "self-cycle", header: { id: "self-cycle", origin: "subagent", parentSession: "self-cycle" } }],
+  ]);
+
+  for (const defaultGrant of [false, true]) {
+    writeSettings({ plugin: { autoCheckUpdates: false, defaultGrant } }, first.home);
+    const restarted = await sessionHarness(`cold-restore-${defaultGrant}`, {
+      home: first.home,
+      sessions: loadedOnlyChildren,
+    });
+    const childOn = restarted.agentFor("child-on", loadedOnlyChildren.get("child-on").header);
+    const childOff = restarted.agentFor("child-off", loadedOnlyChildren.get("child-off").header);
+    const forkOn = restarted.agentFor("fork-on", loadedOnlyChildren.get("fork-on").header);
+    const cycleA = restarted.agentFor("cycle-a", loadedOnlyChildren.get("cycle-a").header);
+    const selfCycle = restarted.agentFor("self-cycle", loadedOnlyChildren.get("self-cycle").header);
+
+    assert.equal(restarted.read("child-on").enabled, true, "inherits offline parent's persisted ON grant");
+    assert.equal(restarted.read("child-off").enabled, false, "inherits offline parent's persisted OFF grant even when defaultGrant is true");
+    assert.equal(restarted.read("fork-on").enabled, defaultGrant, "a fork does not inherit an offline parent's grant");
+    assert.equal(restarted.read("cycle-a").enabled, defaultGrant, "a 2-node parent cycle terminates cleanly");
+    assert.equal(restarted.read("self-cycle").enabled, defaultGrant, "a self-referential parent cycle terminates cleanly");
+
+    restarted.created(childOn);
+    restarted.created(childOff);
+    restarted.created(cycleA);
+    restarted.created(selfCycle);
+    assert.deepEqual(
+      restarted.restricted.get("child-on"),
+      ["mcp__windows__Screenshot", "mcp__windows__Click"],
+      "tool gate inherits offline parent's persisted grant",
+    );
+    assert.deepEqual(
+      restarted.restricted.get("child-off"),
+      ["mcp__windows__Screenshot", "mcp__windows__Click", "windows_desktop"],
+      "tool gate inherits offline parent's persisted revocation",
+    );
+    assert.match(restarted.state.guard({ name: "mcp__windows__Click", agent: childOn }) ?? "", /hidden to save context/u);
+    assert.match(restarted.state.guard({ name: "mcp__windows__Click", agent: childOff }) ?? "", /switched off for this session/u);
+    assert.equal(
+      restarted.state.guard({ name: "mcp__windows__Click", agent: forkOn })?.includes("switched off"),
+      !defaultGrant,
+    );
+
+    // Even when `sessions` is completely absent, a subagent agent carrying its
+    // own `session.header` still inherits its offline direct parent's grant.
+    const noSessions = await sessionHarness(`cold-restore-no-store-${defaultGrant}`, { home: first.home });
+    const bareChildOn = noSessions.agentFor("child-on", loadedOnlyChildren.get("child-on").header);
+    const bareChildOff = noSessions.agentFor("child-off", loadedOnlyChildren.get("child-off").header);
+    assert.match(noSessions.state.guard({ name: "mcp__windows__Click", agent: bareChildOn }) ?? "", /hidden to save context/u);
+    assert.match(noSessions.state.guard({ name: "mcp__windows__Click", agent: bareChildOff }) ?? "", /switched off for this session/u);
+  }
+});
+
+test("windows_mcp_doctor distinguishes a healthy bridge with Computer Use OFF and windows_desktop carries catalog keywords", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-doctor-off-"));
+  const profile = join(home, "profiles", "desktop");
+  const binDir = join(home, "bin");
+  mkdirSync(join(profile, "node_modules", "dsh-windows-mcp"), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  // Ensure `which("uv")` succeeds deterministically even on machines without uv.
+  writeFileSync(join(binDir, process.platform === "win32" ? "uv.exe" : "uv"), "", "utf8");
+  writeSettings({ plugin: { autoCheckUpdates: false, defaultGrant: false } }, home);
+  writeFileSync(
+    join(profile, "cordis.patch.yml"),
+    withBridgeOverride(
+      "- id: agent-default-model\n  name: \"@deepseek-ai/dsh-agent-default-model\"\n",
+      bridgeOverrideBlock("C:\\uv\\windows-mcp.exe", { stamp: "2026-12-01T00:00:00.000Z", version: "0.2.21" }),
+    ),
+    "utf8",
+  );
+
+  const previousPath = process.env.PATH;
+  const previousProfile = process.env.DSH_PROFILE_DIR;
+  process.env.PATH = `${binDir}${process.platform === "win32" ? ";" : ":"}${previousPath ?? ""}`;
+  process.env.DSH_PROFILE_DIR = profile;
+  try {
+    const harness = await sessionHarness("doctor-off-verdict", { home });
+    const doctor = harness.registered.find((definition) => definition.name === "windows_mcp_doctor");
+    const reveal = harness.registered.find((definition) => definition.name === "windows_desktop");
+    assert.ok(doctor, "doctor tool must be registered");
+    assert.ok(reveal, "reveal tool must be registered");
+
+    // `tool_catalog` keyword search relies on matching the description text.
+    const description = String(reveal.description ?? "").toLowerCase();
+    for (const keyword of ["mcp__windows", "snapshot", "scroll", "shortcut", "registry", "display", "automation"]) {
+      assert.ok(description.includes(keyword), `windows_desktop description must include search keyword "${keyword}"`);
+    }
+
+    const sessionAgent = harness.agentFor("off-session");
+    const offResult = await doctor.execute({}, { agent: sessionAgent });
+    assert.doesNotMatch(
+      offResult.report,
+      /verdict\s+: configuration looks complete/u,
+      "must not claim configuration looks complete while Computer Use is OFF for this session",
+    );
+    assert.match(offResult.report, /verdict\s+: bridge is healthy \(2 desktop tools registered\), but Computer Use is OFF for this session/u);
+    assert.match(offResult.report, /composer.*default grant.*windows_desktop \/ mcp__windows__\*/u);
+
+    // With lazyTools OFF, the verdict points directly at `mcp__windows__*` (not `windows_desktop`).
+    harness.saveSettings({ lazyTools: false });
+    const offEagerResult = await doctor.execute({}, { agent: sessionAgent });
+    const offEagerVerdict = offEagerResult.report.split("\n").find((line) => line.startsWith("verdict")) ?? "";
+    assert.match(offEagerVerdict, /bridge is healthy \(2 desktop tools registered\), but Computer Use is OFF for this session/u);
+    assert.match(offEagerVerdict, /to expose mcp__windows__\*/u);
+    assert.doesNotMatch(offEagerVerdict, /windows_desktop/u);
+
+    // Turning Computer Use ON for this session restores the complete verdict.
+    harness.write("off-session", true);
+    const onResult = await doctor.execute({}, { agent: sessionAgent });
+    assert.match(onResult.report, /verdict\s+: configuration looks complete/u);
+
+    // When the tool runtime does not expose a listing (`inventory === null`) and
+    // Computer Use is OFF, the verdict still avoids `configuration looks complete`
+    // and omits the tool count while adapting to `lazyTools`.
+    writeSettings({ plugin: { autoCheckUpdates: false, defaultGrant: false, lazyTools: true } }, home);
+    const opaqueLazy = await sessionHarness("doctor-off-opaque-lazy", { home, exposeSchemas: false });
+    const opaqueDoctor = opaqueLazy.registered.find((definition) => definition.name === "windows_mcp_doctor");
+    const opaqueOffLazy = await opaqueDoctor.execute({}, { agent: opaqueLazy.agentFor("opaque-session") });
+    const opaqueLazyVerdict = opaqueOffLazy.report.split("\n").find((line) => line.startsWith("verdict")) ?? "";
+    assert.doesNotMatch(opaqueLazyVerdict, /configuration looks complete/u);
+    assert.doesNotMatch(opaqueLazyVerdict, /desktop tools? registered/u);
+    assert.match(opaqueLazyVerdict, /configuration looks installed, but Computer Use is OFF for this session/u);
+    assert.match(opaqueLazyVerdict, /to expose windows_desktop \/ mcp__windows__\*/u);
+
+    opaqueLazy.saveSettings({ lazyTools: false });
+    const opaqueOffEager = await opaqueDoctor.execute({}, { agent: opaqueLazy.agentFor("opaque-session") });
+    const opaqueEagerVerdict = opaqueOffEager.report.split("\n").find((line) => line.startsWith("verdict")) ?? "";
+    assert.doesNotMatch(opaqueEagerVerdict, /configuration looks complete/u);
+    assert.match(opaqueEagerVerdict, /configuration looks installed, but Computer Use is OFF for this session/u);
+    assert.match(opaqueEagerVerdict, /to expose mcp__windows__\*/u);
+    assert.doesNotMatch(opaqueEagerVerdict, /windows_desktop/u);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR;
+    else process.env.DSH_PROFILE_DIR = previousProfile;
+  }
+});
+
+test("empty or missing session ids fail closed even with defaultGrant ON or a granted parent", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-empty-id-"));
+  writeSettings({ plugin: { autoCheckUpdates: false, defaultGrant: true } }, home);
+  const sessions = new Map([
+    ["parent-on", { id: "parent-on", header: { id: "parent-on" } }],
+  ]);
+  const harness = await sessionHarness("empty-session-id", { home, sessions });
+  harness.write("parent-on", true);
+
+  const reveal = harness.registered.find((definition) => definition.name === "windows_desktop");
+  assert.ok(reveal, "reveal tool must be registered");
+
+  const makeBareScope = (key) => ({
+    get: (name) => (name === "tools" ? {
+      schemas: () => harness.tools.schemas(),
+      restrict(filter) {
+        harness.restricted.set(key, filter.deny ?? []);
+        return () => harness.restricted.delete(key);
+      },
+    } : undefined),
+  });
+
+  const invalidAgents = [
+    // Bare agent with empty string id (no `session`).
+    { key: "empty-agent-id", agent: { id: "", ctx: makeBareScope("empty-agent-id") } },
+    // Subagent carrying empty `session.id` pointing to a granted parent.
+    {
+      key: "empty-session-subagent",
+      agent: {
+        id: "real-agent-id",
+        session: { id: "", header: { id: "", origin: "subagent", parentSession: "parent-on" } },
+        ctx: makeBareScope("empty-session-subagent"),
+      },
+    },
+    // Subagent with missing `session.id` pointing to a granted parent.
+    {
+      key: "missing-session-subagent",
+      agent: {
+        id: "real-agent-id",
+        session: { header: { origin: "subagent", parentSession: "parent-on" } },
+        ctx: makeBareScope("missing-session-subagent"),
+      },
+    },
+    // Session object with empty `session.id` and no parent under `defaultGrant: true`.
+    {
+      key: "empty-session-default",
+      agent: {
+        id: "real-agent-id",
+        session: { id: "" },
+        ctx: makeBareScope("empty-session-default"),
+      },
+    },
+  ];
+
+  for (const { key, agent } of invalidAgents) {
+    harness.created(agent);
+    assert.deepEqual(
+      [...(harness.restricted.get(key) ?? [])].sort(),
+      ["mcp__windows__Click", "mcp__windows__Screenshot", "windows_desktop"],
+      `${key} must hide all desktop tools and windows_desktop`,
+    );
+    assert.match(
+      harness.state.guard({ name: "mcp__windows__Click", agent }) ?? "",
+      /switched off for this session/u,
+      `${key} must be refused by dispatch guard`,
+    );
+    const revealed = reveal.execute({}, { agent });
+    assert.deepEqual(revealed.revealed, [], `${key} must not reveal desktop tools`);
+    assert.match(String(revealed.note), /switched off/u);
+  }
+});
+
+test("sessionLookup uses ctx.get without touching ctx.sessions and ignores empty session ids", async () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-lookup-proxy-"));
+  writeSettings({ plugin: { autoCheckUpdates: false } }, home);
+  const fresh = await import(`../lib/index.js?lookup-proxy=${Date.now()}`);
+
+  const routes = new Map();
+  let getSessionsCalls = 0;
+  let directPropertyAccesses = 0;
+  let storeGetCalls = 0;
+  let mountedStore = null;
+
+  const ctx = {
+    logger: { warn() {} },
+    get(key) {
+      if (key === "sessions") {
+        getSessionsCalls += 1;
+        return mountedStore ?? undefined;
+      }
+      return undefined;
+    },
+    get sessions() {
+      directPropertyAccesses += 1;
+      throw new Error("Cordis proxy must not be probed via ctx.sessions when ctx.get exists");
+    },
+    inject(services, callback) {
+      if (services.includes("webServer")) {
+        callback({
+          webServer: { register(candidate) { routes.set(candidate.path, candidate); return () => {}; } },
+          get: (key) => (key === "connection" ? guiConnection : undefined),
+        });
+        return;
+      }
+      callback({ tools: { register() { return () => {}; }, guard() { return () => {}; }, schemas: () => [] } });
+    },
+  };
+
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    fresh.apply(ctx);
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+  }
+
+  const route = routes.get("/dsh-windows-mcp/state");
+  assert.ok(route, "state route must be registered");
+
+  // Unmounted `sessions`: `ctx.get("sessions")` returns undefined, and `ctx.sessions`
+  // must never be accessed as a fallback.
+  const firstRead = fakeResponse();
+  route.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=child" }, firstRead);
+  assert.equal(firstRead.status, 200);
+  assert.equal(JSON.parse(firstRead.body).enabled, false);
+  assert.equal(directPropertyAccesses, 0, "must never read ctx.sessions when ctx.get is a function");
+  assert.ok(getSessionsCalls >= 1);
+
+  // Mount `sessions` later and verify empty/missing sessionId skips store lookup.
+  mountedStore = {
+    get(id) {
+      storeGetCalls += 1;
+      return id === "child"
+        ? { id: "child", header: { id: "child", origin: "subagent", parentSession: "parent" } }
+        : undefined;
+    },
+  };
+  const emptyRead = fakeResponse();
+  route.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=" }, emptyRead);
+  assert.equal(emptyRead.status, 200);
+  assert.equal(storeGetCalls, 0, "empty sessionId must not call sessions.get");
+
+  const grantParent = fakeResponse();
+  route.handler(fakeRequest("POST", '{"enabled":true,"sessionId":"parent"}'), grantParent);
+  assert.equal(grantParent.status, 200);
+
+  const childRead = fakeResponse();
+  route.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=child" }, childRead);
+  assert.equal(childRead.status, 200);
+  assert.equal(JSON.parse(childRead.body).enabled, true);
+  assert.equal(directPropertyAccesses, 0, "still never accesses ctx.sessions directly");
 });
 
 test("explicit Computer Use grants survive restart and a new child uses its parent's restored decision", async () => {

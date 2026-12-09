@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { bridgeOverrideBlock, writeBridgeOverride } from "../lib/dependency.js";
+import { PROFILE_BLOCK_BEGIN, PROFILE_BLOCK_END, bridgeOverrideBlock, writeBridgeOverride } from "../lib/dependency.js";
 import { MIRROR_CANDIDATES, mirrorCandidates } from "../lib/mirrors.js";
 import {
   DEFAULT_SETTINGS,
@@ -165,6 +165,205 @@ test("the default bridge row is unchanged and matches the defaults", () => {
   );
   assert.equal(readBridgeSettings(block).toolCallTimeoutMs, 120000);
   assert.equal(bridgeSettingsMatch(defaultSettings(), block), true);
+});
+
+test("readBridgeSettings isolates windows-mcp-bridge from sibling rows inside the marker interval", () => {
+  const custom = defaultSettings();
+  custom.bridge.toolCallTimeoutMs = 45000;
+  custom.bridge.excludeTools = [];
+  custom.bridge.screenshotScale = 0.5;
+  custom.bridge.screenshotBackend = "mss";
+  custom.bridge.disableFlash = false;
+
+  const bridgeBlock = bridgeOverrideBlock("C:\\uv\\windows-mcp.exe", {
+    settings: custom.bridge,
+    stamp: "2026-12-01T00:00:00.000Z",
+    version: "0.2.21",
+  });
+  const foreignRow = [
+    "- id: ds-harness-remote",
+    '  name: "ds-harness-remote"',
+    "  disabled: false",
+    "  config:",
+    '    args: [remote, --exclude-tools, "App,PowerShell"]',
+    "    toolCallTimeoutMs: 9000",
+    '    env: { WINDOWS_MCP_DISABLE_FLASH: "1", WINDOWS_MCP_SCREENSHOT_SCALE: "0.25", WINDOWS_MCP_SCREENSHOT_BACKEND: "pillow" }',
+  ].join("\n");
+
+  // Sibling row placed BEFORE windows-mcp-bridge inside the marker interval.
+  const foreignBefore = bridgeBlock.replace(
+    PROFILE_BLOCK_BEGIN,
+    `${PROFILE_BLOCK_BEGIN}\n${foreignRow}`,
+  );
+  const parsedBefore = readBridgeSettings(foreignBefore);
+  assert.equal(parsedBefore.toolCallTimeoutMs, 45000, "must ignore ds-harness-remote's toolCallTimeoutMs");
+  assert.deepEqual(parsedBefore.excludeTools, [], "must ignore ds-harness-remote's args/--exclude-tools");
+  assert.equal(parsedBefore.screenshotScale, 0.5, "must ignore ds-harness-remote's screenshot scale");
+  assert.equal(parsedBefore.screenshotBackend, "mss", "must ignore ds-harness-remote's screenshot backend");
+  assert.equal(parsedBefore.disableFlash, false, "must ignore ds-harness-remote's WINDOWS_MCP_DISABLE_FLASH");
+  assert.equal(bridgeSettingsMatch(custom, foreignBefore), true);
+
+  // Sibling row placed AFTER windows-mcp-bridge when optional keys are omitted
+  // from windows-mcp-bridge (disableFlash=false and screenshotBackend="auto").
+  const autoBackend = defaultSettings();
+  autoBackend.bridge.toolCallTimeoutMs = 60000;
+  autoBackend.bridge.excludeTools = ["PowerShell"];
+  autoBackend.bridge.screenshotScale = 1;
+  autoBackend.bridge.screenshotBackend = "auto";
+  autoBackend.bridge.disableFlash = false;
+
+  const autoBlock = bridgeOverrideBlock("C:\\uv\\windows-mcp.exe", {
+    settings: autoBackend.bridge,
+    stamp: "2026-12-01T00:00:00.000Z",
+    version: "0.2.21",
+  });
+  const foreignAfter = autoBlock.replace(
+    PROFILE_BLOCK_END,
+    `${foreignRow}\n${PROFILE_BLOCK_END}`,
+  );
+  const parsedAfter = readBridgeSettings(foreignAfter);
+  assert.equal(parsedAfter.toolCallTimeoutMs, 60000);
+  assert.deepEqual(parsedAfter.excludeTools, ["PowerShell"]);
+  assert.equal(parsedAfter.screenshotScale, 1);
+  assert.equal(parsedAfter.screenshotBackend, undefined, "must not bleed into trailing ds-harness-remote's backend");
+  assert.equal(parsedAfter.disableFlash, false, "must not bleed into trailing ds-harness-remote's disableFlash");
+  assert.equal(bridgeSettingsMatch(autoBackend, foreignAfter), true);
+
+  // Marker interval containing ONLY a sibling plugin (including a nested id key
+  // under its config) must report no bridge row at all.
+  const onlyForeign = [
+    PROFILE_BLOCK_BEGIN,
+    "- id: ds-harness-remote",
+    "  config:",
+    "    id: windows-mcp-bridge",
+    "    toolCallTimeoutMs: 7777",
+    '    args: [serve, --exclude-tools, "App"]',
+    '    env: { WINDOWS_MCP_DISABLE_FLASH: "1", WINDOWS_MCP_SCREENSHOT_SCALE: "0.25", WINDOWS_MCP_SCREENSHOT_BACKEND: "dxcam" }',
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.deepEqual(readBridgeSettings(onlyForeign), {
+    toolCallTimeoutMs: undefined,
+    excludeTools: undefined,
+    screenshotScale: undefined,
+    screenshotBackend: undefined,
+    disableFlash: undefined,
+  });
+});
+
+test("readBridgeSettings handles YAML row shapes, CRLF, comments, block scalars and multiline quotes", () => {
+  // 1. `- name:` before `id: windows-mcp-bridge`
+  const nameBeforeId = [
+    PROFILE_BLOCK_BEGIN,
+    '- name: "@deepseek-ai/dsh-mcp-client"',
+    "  id: windows-mcp-bridge",
+    "  config:",
+    "    args: [serve]",
+    "    toolCallTimeoutMs: 31000",
+    '    env: { WINDOWS_MCP_SCREENSHOT_SCALE: "0.5" }',
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.equal(readBridgeSettings(nameBeforeId).toolCallTimeoutMs, 31000);
+  assert.equal(readBridgeSettings(nameBeforeId).screenshotScale, 0.5);
+  assert.equal(readBridgeSettings(nameBeforeId).disableFlash, false);
+
+  // 2. Bare `-` followed by newline
+  const bareDash = [
+    PROFILE_BLOCK_BEGIN,
+    "-",
+    "  id: windows-mcp-bridge",
+    "  config:",
+    "    toolCallTimeoutMs: 32000",
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.equal(readBridgeSettings(bareDash).toolCallTimeoutMs, 32000);
+
+  // 3. `- # comment` must not pin keyIndent to the `#` column
+  const dashComment = [
+    PROFILE_BLOCK_BEGIN,
+    "- # bridge entry comment",
+    "    id: windows-mcp-bridge",
+    "    config:",
+    "      toolCallTimeoutMs: 33000",
+    '      env: { WINDOWS_MCP_DISABLE_FLASH: "1" }',
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.equal(readBridgeSettings(dashComment).toolCallTimeoutMs, 33000);
+  assert.equal(readBridgeSettings(dashComment).disableFlash, true);
+
+  // 4. Leading spaces + CRLF line endings + trailing comment with leading whitespace
+  const indentedCrlf = [
+    PROFILE_BLOCK_BEGIN,
+    "  - id: windows-mcp-bridge # active bridge",
+    "    config:",
+    "      args: [serve, --exclude-tools, \"App\"]",
+    "      toolCallTimeoutMs: 34000",
+    '      env: { WINDOWS_MCP_SCREENSHOT_BACKEND: "dxcam" }',
+    PROFILE_BLOCK_END,
+  ].join("\r\n");
+  const parsedCrlf = readBridgeSettings(indentedCrlf);
+  assert.equal(parsedCrlf.toolCallTimeoutMs, 34000);
+  assert.deepEqual(parsedCrlf.excludeTools, ["App"]);
+  assert.equal(parsedCrlf.screenshotBackend, "dxcam");
+  assert.equal(parsedCrlf.disableFlash, false);
+
+  // 5. `windows-mcp-bridge#other` is a distinct plain scalar, NOT a comment
+  const hashInScalar = [
+    PROFILE_BLOCK_BEGIN,
+    "- id: windows-mcp-bridge#other",
+    "  config:",
+    "    toolCallTimeoutMs: 11111",
+    "- id: windows-mcp-bridge",
+    "  config:",
+    "    toolCallTimeoutMs: 35000",
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.equal(readBridgeSettings(hashInScalar).toolCallTimeoutMs, 35000);
+
+  const onlyHashInScalar = [
+    PROFILE_BLOCK_BEGIN,
+    "- id: windows-mcp-bridge#other",
+    "  config:",
+    "    toolCallTimeoutMs: 11111",
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  assert.equal(readBridgeSettings(onlyHashInScalar).toolCallTimeoutMs, undefined);
+  assert.equal(readBridgeSettings(onlyHashInScalar).disableFlash, undefined);
+
+  // 6. Fake `id: windows-mcp-bridge` inside block scalars (`|` / `>-`) and
+  // multiline single/double-quoted strings of sibling rows must be ignored.
+  const fakeIdsInScalars = [
+    PROFILE_BLOCK_BEGIN,
+    "- name: ds-harness-remote-block",
+    "  description: |",
+    "    id: windows-mcp-bridge",
+    "    toolCallTimeoutMs: 12345",
+    "  folded: >-",
+    "    id: windows-mcp-bridge",
+    "  config:",
+    "    toolCallTimeoutMs: 12345",
+    "- |",
+    "  id: windows-mcp-bridge",
+    "  toolCallTimeoutMs: 22222",
+    '- name: "ds-harness-remote-dq',
+    "  id: windows-mcp-bridge",
+    '  still quoted"',
+    "  config:",
+    "    toolCallTimeoutMs: 23456",
+    "- name: 'ds-harness-remote-sq",
+    "  id: windows-mcp-bridge",
+    "  still quoted'",
+    "  config:",
+    "    toolCallTimeoutMs: 24567",
+    "- id: windows-mcp-bridge",
+    "  config:",
+    "    toolCallTimeoutMs: 36000",
+    '    env: { WINDOWS_MCP_SCREENSHOT_SCALE: "0.75" }',
+    PROFILE_BLOCK_END,
+  ].join("\n");
+  const parsedScalars = readBridgeSettings(fakeIdsInScalars);
+  assert.equal(parsedScalars.toolCallTimeoutMs, 36000, "must skip fake ids inside block scalars and multiline quotes");
+  assert.equal(parsedScalars.screenshotScale, 0.75);
+  assert.equal(parsedScalars.disableFlash, false);
 });
 
 test("the profile writer keeps the user settings when it rewrites the patch", () => {

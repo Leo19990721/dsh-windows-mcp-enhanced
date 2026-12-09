@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.22] - 2026-12-10
+
+### Fixed
+
+- **Subagent Computer Use grant inheritance across restarts and late-mounted session stores.**
+  `sessionLookup` now resolves the `sessions` service dynamically on each call, and
+  `grantChainOf` records `parentSession` IDs before looking up live parent sessions so
+  cold-restored subagents still inherit persisted parent grants. Bare-agent lookups also
+  resolve full subagent lineage and guard empty IDs or cycles.
+- **Scoped bridge settings parsing inside profile patch blocks.** `readBridgeSettings`
+  now isolates the single `id: windows-mcp-bridge` YAML sequence item (respecting quoted
+  strings and block scalars), preventing sibling entries appended before the end marker
+  from shadowing bridge fields.
+- **Clearer `windows_mcp_doctor` verdict and `windows_desktop` capability summary.**
+  `windows_mcp_doctor` explicitly distinguishes a healthy bridge whose Computer Use
+  toggle is OFF for the active session, and `windows_desktop` lists all bridged desktop
+  capability groups.
+
 ## [0.2.21] - 2026-12-08
 
 ### Fixed

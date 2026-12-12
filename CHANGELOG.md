@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.23] - 2026-12-13
+
+### Fixed
+
+- On DSH 0.3.0-rc.1, discover bridge tools via the native root's unscoped
+  `getAll()` so a session's current deny mask never hides the names needed
+  to rebuild it. The 0.2.2-rc.5 path and dispatch guard remain in place.
+- Require WebServer's admitted live owner Peer for management routes on 0.3,
+  with interactive participation for writes. Preserve legacy browser checks.
+- Keep the managed bridge override before a YAML document end (`...`),
+  preserving trailer comments and other rows. Use the Host's lock convention,
+  back up the original and publish a completed sibling file atomically.
+  A busy lock, ambiguous document or detected conflicting edit aborts the write.
+
 ## [0.2.22] - 2026-12-10
 
 ### Fixed

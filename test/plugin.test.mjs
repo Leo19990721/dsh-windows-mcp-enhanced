@@ -17,7 +17,7 @@
  * still run.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -414,6 +414,7 @@ test("a mutation without the GUI session cookie is refused", async () => {
             if (key === "tools") return { schemas: () => [] };
             if (key === "webServer") return { protocol: "http:" };
             if (key === "connection") return connection;
+            if (key === "connection.authentication") return connection?.authentication;
             return undefined;
           },
         });
@@ -462,6 +463,44 @@ test("a mutation without the GUI session cookie is refused", async () => {
   const unchanged = fakeResponse();
   unauthenticated.handler({ method: "GET", url: "/dsh-windows-mcp/state?sessionId=session-1" }, unchanged);
   assert.equal(JSON.parse(unchanged.body).enabled, true);
+
+  // WebServer 0.3 passes the admitted Peer as a third argument; no credential
+  // from the request can stand in for that argument.
+  routes.clear();
+  fresh.apply(makeCtx({ authentication: { authenticate() { assert.fail("do not repeat Host admission"); } } }));
+  const modern = routes.get("/dsh-windows-mcp/state");
+  const owner = { principal: { kind: "owner" }, interactions: "answer", signal: new AbortController().signal };
+  const toggle = () => fakeRequest("POST", '{"enabled":false,"sessionId":"session-1"}', null);
+  for (const peer of [undefined, { ...owner, principal: { kind: "guest" } }, { ...owner, signal: AbortSignal.abort() }, { ...owner, interactions: "none" }]) {
+    for (const path of ["/dsh-windows-mcp/state", "/dsh-windows-mcp/settings"]) {
+      const response = fakeResponse();
+      routes.get(path).handler(Object.assign(toggle(), { peer: owner }), response, peer);
+      assert.ok([401, 403].includes(response.status), `no mutation for missing, non-owner, disposed or non-interactive Peer on ${path}`);
+      assert.equal(readFileSync(join(home, GRANTS_FILE), "utf8"), saved);
+    }
+  }
+  for (const [path, body] of [
+    ["state", { enabled: false, sessionId: "session-1" }], ["settings", { settings: { plugin: { welcomeSeen: true } } }],
+    ["welcome", { seen: true }], ["update", { action: "cancel" }],
+  ]) {
+    const controller = new AbortController();
+    const response = fakeResponse();
+    const request = fakeRequest("POST", JSON.stringify(body), null);
+    const on = request.on;
+    request.on = (event, callback) => {
+      if (event === "end") controller.abort();
+      return on(event, callback);
+    };
+    const files = readdirSync(home);
+    routes.get(`/dsh-windows-mcp/${path}`).handler(request, response, { ...owner, signal: controller.signal });
+    assert.equal(response.status, 403, `revoked during ${path} body`);
+    assert.deepEqual(readdirSync(home), files);
+    assert.equal(readFileSync(join(home, GRANTS_FILE), "utf8"), saved);
+  }
+  const interactive = fakeResponse();
+  modern.handler(toggle(), interactive, owner);
+  assert.equal(interactive.status, 200);
+  assert.equal(JSON.parse(interactive.body).enabled, false);
 });
 
 test("lazy tools reveal the desktop capabilities only on demand", async () => {
@@ -903,6 +942,29 @@ async function sessionHarness(tag, options = {}) {
 
   return { home, fresh, routes, events, restricted, registered, tools, agentFor, read, write, created, saveSettings, state, warnings };
 }
+
+test("a native getAll registry keeps restrictions stable and reveals only the matching bridge tools", async () => {
+  const h = await sessionHarness("native-registry", { exposeSchemas: false });
+  const agent = h.agentFor("native");
+  const names = ["windows_desktop", "mcp__windows__Screenshot", "mcp__windows__Click", "unrelated"];
+  // getAll(agent) is *already filtered* by the previous restriction.
+  h.tools.getAll = (scope) => names.filter(name => !h.restricted.get(scope?.id)?.includes(name))
+    .map(name => ({ name, description: name, parameters: { type: "object" } }));
+  h.created(agent);
+  assert.deepEqual(h.tools.getAll(agent).map(tool => tool.name), ["unrelated"]);
+  h.events.get("tools/change")();
+  assert.deepEqual(h.tools.getAll(agent).map(tool => tool.name), ["unrelated"]);
+  h.write(agent.id, true);
+  const reveal = h.registered.find(tool => tool.name === "windows_desktop");
+  const result = reveal.execute({ query: "click" }, { agent });
+  assert.deepEqual(result.revealed, ["mcp__windows__Click"]);
+  names.push("mcp__windows__Scroll");
+  h.events.get("tools/change")();
+  assert.deepEqual(h.tools.getAll(agent).map(tool => tool.name), ["windows_desktop", "mcp__windows__Click", "unrelated"]);
+  assert.match(h.state.guard({ name: "mcp__windows__Scroll", agent }), /hidden/u);
+  h.write(agent.id, false);
+  assert.deepEqual(h.tools.getAll(agent).map(tool => tool.name), ["unrelated"]);
+});
 
 test("the Computer Use switch belongs to one conversation, not to the host", async () => {
   // One host-wide flag meant the pill in one window silently moved every other
@@ -2503,6 +2565,92 @@ test("a missing end marker does not drop the rows below it", () => {
 
   assert.ok(rewritten.includes('- id: mnemon'), "a row after the bridge row survives a broken marker pair");
   assert.equal(rewritten.split("- id: windows-mcp-bridge").length - 1, 1, "the bridge row is written once");
+});
+
+test("the bridge stays in one YAML document before its explicit end marker", () => {
+  const block = bridgeOverrideBlock("D:\\other\\windows-mcp.exe");
+  for (const eol of ["\n", "\r\n"]) {
+    const tail = ["...  # end", "# keep this", ""].join(eol);
+    const source = ["\uFEFF---", "- id: example", "  config: |", "    ...", tail].join(eol);
+    const once = withBridgeOverride(source, block, eol);
+    assert.ok(once.startsWith("\uFEFF---"));
+    assert.ok(once.endsWith(tail));
+    assert.equal(withBridgeOverride(once, block, eol), once);
+    if (yaml) {
+      assert.deepEqual(yaml.load(once).map(row => row.id), ["example", "windows-mcp-bridge"]);
+      assert.equal(yaml.load(once)[0].config, "...\n");
+    }
+  }
+  for (const source of ["- id: other\n...", "---\n[]\n...\n", "# empty\n...\n"]) {
+    const next = withBridgeOverride(source, block);
+    assert.ok(next.endsWith("\n...\n"));
+    if (yaml) assert.equal(yaml.load(next).at(-1).id, "windows-mcp-bridge");
+  }
+});
+
+test("rewriting the bridge preserves foreign row order, block scalar endings and marker-like text", () => {
+  const block = bridgeOverrideBlock("D:\\other\\windows-mcp.exe");
+  const start = block.split("\n")[0];
+  const source = ["- id: first", "  value: |+", `    ${start}`, "", "", "..."].join("\n");
+  const once = withBridgeOverride(source, block);
+  const changed = once.replace("# <<< dsh-windows-mcp <<<", "- id: middle\n# <<< dsh-windows-mcp <<<\n- id: last");
+  const next = withBridgeOverride(changed, block);
+  assert.equal(withBridgeOverride(next, block), next);
+  if (yaml) {
+    const parsed = yaml.load(next);
+    assert.deepEqual(parsed.map(row => row.id), ["first", "middle", "last", "windows-mcp-bridge"]);
+    assert.deepEqual(parsed[0], yaml.load(source)[0]);
+  }
+});
+
+test("the bridge writer publishes atomically and refuses conflicting writes or documents", () => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-windows-mcp-atomic-"));
+  try {
+    const profile = join(home, "profiles", "test");
+    mkdirSync(join(profile, "node_modules", "dsh-windows-mcp"), { recursive: true });
+    const file = join(profile, "cordis.patch.yml");
+    const original = "- id: other\n  config: {value: !!js 'process.env.EXAMPLE'}\n...\n";
+    const executable = join(home, "fixture.exe");
+    writeFileSync(executable, "");
+    const options = { home, env: { DSH_PROFILE_DIR: profile } };
+    writeFileSync(file, original);
+    linkSync(file, join(home, "old-inode"));
+    const result = writeBridgeOverride(executable, options);
+    assert.equal(result.ok, true);
+    assert.equal(readFileSync(join(home, "old-inode"), "utf8"), original);
+    assert.equal(readFileSync(result.backup, "utf8"), original);
+    assert.ok(readFileSync(file, "utf8").endsWith("\n...\n"));
+    for (const bad of [
+      original + "---\n- id: second\n", original + "- id: other\n",
+      "- id: windows-mcp-bridge\n  disabled: true\n",
+      "- disabled: true\n  id: windows-mcp-bridge\n",
+      "- {id: windows-mcp-bridge, disabled: true}\n",
+      "-\n  id: windows-mcp-bridge\n  disabled: true\n",
+      '- "id": "windows-mcp-\\u0062ridge"\n  disabled: true\n',
+      '- id: other\n  config: &row {id: windows-mcp-bridge, disabled: true}\n- *row\n',
+      '- id: other\n  config: {unclosed\n',
+      bridgeOverrideBlock(executable).replace('disabled: false', 'disabled: true'),
+    ]) {
+      writeFileSync(file, bad);
+      const files = readdirSync(profile);
+      assert.equal(writeBridgeOverride(executable, options).ok, false);
+      assert.equal(readFileSync(file, "utf8"), bad);
+      assert.deepEqual(readdirSync(profile), files, "rejected entries leave no new backup, lock or temporary file");
+    }
+    writeFileSync(file, original);
+    writeFileSync(`${file}.lock`, `${process.pid}\n`);
+    assert.equal(writeBridgeOverride(executable, options).ok, false);
+    assert.equal(readFileSync(file, "utf8"), original);
+    assert.equal(readFileSync(`${file}.lock`, "utf8"), `${process.pid}\n`);
+    rmSync(`${file}.lock`);
+    const raced = writeBridgeOverride(executable, { ...options, get settings() {
+      writeFileSync(file, "- id: concurrent\n");
+      return {};
+    } });
+    assert.equal(raced.ok, false);
+    assert.equal(readFileSync(file, "utf8"), "- id: concurrent\n");
+    assert.ok(!readdirSync(profile).some(name => /\.(?:lock|tmp)$/u.test(name)));
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("writeBridgeOverride finds the profile, backs it up and writes the row", () => {

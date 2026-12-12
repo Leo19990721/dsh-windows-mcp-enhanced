@@ -296,12 +296,18 @@ What the design does and does not do:
 - **Remote serving is upstream's problem, not a hidden default.** If you switch
   to HTTP, upstream enforces loopback host filtering and refuses to start on a
   non-loopback address without an auth key.
-- **Computer Use changes require the DSH window’s signed browser cookie.**
-  `POST /dsh-windows-mcp/state` returns `401` if the cookie cannot be verified.
-  Reads stay available. If the host has no browser verifier, `/state` reports
-  `"gate": {"cookie": "unobservable"}` and the switch is read-only. Keep the web
-  server on loopback in that composition.
-- When the host provides a browser verifier, the other management routes also check the cookie.
+- **0.2.23 supports DSH 0.3.0-rc.1's native registry and Peer admission.**
+  Management requests require a live owner Peer admitted by WebServer. Writes
+  additionally require interactive participation. This is not proof of physical
+  presence: trusted owner clients can also request interactive access. Restrict
+  access to the Host and its credentials. On 0.2.2-rc.5 the signed browser cookie
+  check remains in place. A legacy host without a verifier cannot change a
+  session grant; keep that server on loopback.
+- Bridge updates lock the profile, check ownership with the Host's YAML parser,
+  make a backup and publish the complete row before a document end (`...`).
+  Manual overrides, disabled bridge rows and ambiguous or unverifiable patches
+  require review instead of an automatic rewrite. On a lock or conflicting edit,
+  let the current save finish, reload the profile and retry.
 - **The DSH state directory is trusted local storage.** The last 256 explicitly
   updated session choices are stored in `dsh-windows-mcp.session-grants.json`
   alongside `dsh-windows-mcp.settings.json`. Choices that leave this history

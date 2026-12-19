@@ -61,14 +61,17 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
     await Promise.all([...ctx.registry.values()].flatMap(entry => [...entry.fibers].map(fiber => fiber.await())));
     if (connection.ConnectionAuthentication) {
       const route = routes.get("/dsh-windows-mcp/state");
-      const status = peer => {
+      const status = (peer, url) => {
         const response = { writeHead(code) { this.code = code; }, end(body) { this.body = JSON.parse(body); } };
-        route.handler({ method: "GET" }, response, peer);
+        route.handler({ method: "GET", url }, response, peer);
         return response;
       };
       const owner = ctx.connection.createPeer({ principal: { kind: "owner" } });
+      const pill = "/dsh-windows-mcp/state?view=pill&sessionId=synthetic-on";
       assert.equal(status(undefined).code, 401);
+      assert.equal(status(undefined, pill).code, 401);
       assert.equal(status(owner).body.gate.peer, "required");
+      assert.deepEqual(status(owner, pill).body, { enabled: true, scope: "session", sessionId: "synthetic-on", bridged: 0 });
       const { EventEmitter } = await import("node:events");
       const request = Object.assign(new EventEmitter(), { method: "POST" });
       const response = { writeHead(code) { this.code = code; }, end() {} };
@@ -78,6 +81,7 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
       request.emit("end");
       assert.equal(response.code, 403, "an owner disposed during upload cannot change the session");
       assert.equal(status(owner).code, 403);
+      assert.equal(status(owner, pill).code, 403);
     }
     const visible = agent => (ctx.tools.getAll?.(agent) ?? ctx.tools.schemas(agent)).map(tool => tool.name);
     const createAgent = id => {
@@ -109,6 +113,22 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
     assert.ok(visible(allowed).includes(name));
     assert.equal(ctx.tools.checkGuards({ name, agent: allowed }), undefined);
     assert.ok(!visible(denied).includes(name));
+    if (connection.ConnectionAuthentication) {
+      const { EventEmitter } = await import("node:events");
+      const owner = ctx.connection.createPeer({ principal: { kind: "owner" } });
+      const route = routes.get("/dsh-windows-mcp/state");
+      const response = { writeHead(code) { this.code = code; }, end(body) { this.body = JSON.parse(body); } };
+      const request = Object.assign(new EventEmitter(), { method: "POST" });
+      route.handler(request, response, owner);
+      request.emit("data", Buffer.from(JSON.stringify({ sessionId: allowed.id, enabled: false })));
+      request.emit("end");
+      assert.equal(response.code, 200);
+      route.handler({ method: "GET", url: `?view=pill&sessionId=${allowed.id}` }, response, owner);
+      assert.deepEqual(response.body, { enabled: false, scope: "session", sessionId: allowed.id, bridged: 1 });
+      assert.ok(!visible(allowed).includes(name));
+      assert.ok(ctx.tools.checkGuards({ name, agent: allowed }));
+      await owner.dispose();
+    }
     await gate.dispose();
     assert.ok(visible(denied).includes(name));
     assert.equal(ctx.tools.checkGuards({ name, agent: denied }), undefined);

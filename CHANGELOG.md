@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.24] - 2026-12-20
+
+### Changed
+
+- The composer reads live session grants and tool counts without probing the disk for installed builds. Full diagnostics are still available to the settings page.
+- Look up installed badges on demand instead of polling the plugin manager at startup and every 30 seconds. Concurrent reads share the same lookup. The official bridge retains ownership of startup and reconnects.
+
 ## [0.2.23] - 2026-12-13
 
 ### Fixed

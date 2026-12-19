@@ -177,6 +177,69 @@ test("featured-plugins integration never breaks apply() and stays wired", () => 
   assert.ok(clientSource.includes(">>> dsh-featured inline"), "the client half must inline the featured module");
 });
 
+test("featured badges look up installed bundles only on valid requests and share one refresh", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "dwmc-badges-"));
+  writeSettings({ plugin: { autoCheckUpdates: false } }, home);
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  const timer = t.mock.method(globalThis, "setInterval", () => null);
+  let route, detach, mount;
+  const effect = (start) => start();
+  const listing = t.mock.fn(async () => [{ name: "one", version: "1", installed: true }, { name: "two", installed: false }]);
+  apply({
+    logger: { warn() {} }, effect, provide() { return () => {}; }, get() {},
+    inject(keys, callback) {
+      if (keys.includes("pluginManager")) {
+        mount = (listBundles) => callback({ pluginManager: { listBundles }, effect(start) { detach = start(); } });
+        mount(listing);
+      } else if (keys.includes("webServer")) {
+        callback({ effect, webServer: { register(candidate) {
+          if (candidate.path === "/dsh-plugins-plugin/featured") route = candidate;
+          return () => {};
+        } } });
+      } else if (!keys.length) callback({ effect });
+    },
+  });
+  const request = async (method = "GET", headers = {}, status = 200) => {
+    const response = fakeResponse();
+    await route.handler({ method, headers }, response);
+    assert.equal(response.status, status);
+    return JSON.parse(response.body).data?.installed;
+  };
+  await request("POST", {}, 405);
+  await request("GET", { origin: "https://other.example", host: "local.example" }, 403);
+  assert.equal(timer.mock.callCount(), 0);
+  assert.ok(!fetch.mock.calls.some(({ arguments: [url] }) => String(url).endsWith("/plugins.json")));
+  assert.equal(listing.mock.callCount(), 0);
+  assert.deepEqual(await Promise.all([request(), request()]), [{ one: "1" }, { one: "1" }]);
+  now += 29_999;
+  assert.deepEqual(await request(), { one: "1" });
+  assert.equal(listing.mock.callCount(), 1);
+  now += 1;
+  listing.mock.mockImplementationOnce(() => { throw new Error("busy"); });
+  assert.deepEqual(await request(), { one: "1" });
+  assert.equal(listing.mock.callCount(), 2);
+  now += 30_000;
+  const late = Promise.withResolvers();
+  listing.mock.mockImplementationOnce(() => late.promise);
+  const old = request();
+  await Promise.resolve();
+  assert.equal(listing.mock.callCount(), 3);
+  detach();
+  mount(async () => []);
+  assert.deepEqual(await request(), {});
+  late.resolve([{ name: "obsolete", installed: true }]);
+  assert.deepEqual(await old, {}, "a disposed service cannot overwrite the replacement's result");
+});
+
 test("the Featured tab installs the full plugin only after its button is pressed", () => {
   // Opening the tab used to start an install on mount. A tab the user merely
   // looks at must never install a package from the registry.
@@ -942,6 +1005,31 @@ async function sessionHarness(tag, options = {}) {
 
   return { home, fresh, routes, events, restricted, registered, tools, agentFor, read, write, created, saveSettings, state, warnings };
 }
+
+test("the lightweight pill view reads live session grants and registrations without management details", async (t) => {
+  const sessions = new Map([["child", { id: "child", header: { origin: "subagent", parentSession: "a&b" } }]]);
+  const h = await sessionHarness("pill", { sessions });
+  t.after(() => rmSync(h.home, { recursive: true, force: true }));
+  const pill = (id) => {
+    const response = fakeResponse();
+    h.routes.get("/dsh-windows-mcp/state").handler({ method: "GET", url: `?view=pill&sessionId=${encodeURIComponent(id)}` }, response);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers["cache-control"], "no-store");
+    return JSON.parse(response.body);
+  };
+  assert.deepEqual(pill(""), { enabled: null, scope: "session", sessionId: null, bridged: 2 });
+  assert.ok(h.write("a&b", true).dependency, "writes keep the original full response");
+  assert.deepEqual(pill("a&b"), { enabled: true, scope: "session", sessionId: "a&b", bridged: 2 });
+  assert.equal(pill("other").enabled, false);
+  assert.equal(pill("child").enabled, true);
+  h.write("a&b", false);
+  assert.equal(pill("child").enabled, false);
+  h.tools.getAll = () => [];
+  assert.equal(pill("child").bridged, 0);
+  h.tools.getAll = () => [{ name: "mcp__windows__Example" }];
+  assert.equal(pill("child").bridged, 1);
+  assert.ok(h.read("child").settings, "legacy reads still return management details");
+});
 
 test("a native getAll registry keeps restrictions stable and reveals only the matching bridge tools", async () => {
   const h = await sessionHarness("native-registry", { exposeSchemas: false });
@@ -1824,7 +1912,7 @@ test("the pill asks about its own session, never about the host", async () => {
 
   assert.deepEqual(
     calls.map((call) => call.url),
-    ["/dsh-windows-mcp/state?sessionId=session-1"],
+    ["/dsh-windows-mcp/state?view=pill&sessionId=session-1"],
     "the read names the conversation the cell is drawn in",
   );
   assert.match(

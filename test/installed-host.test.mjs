@@ -3,12 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const install = process.env.DSH_INSTALL_DIR;
-test("installed Host applies and releases scoped native tool restrictions", { skip: !install || !process.versions.electron }, async () => {
+test("installed Host applies office defaults and releases scoped native tool restrictions", { skip: !install || !process.versions.electron }, async (t) => {
   const load = createRequire(join(install, "package.json"));
   const { Context } = load("@deepseek-ai/cordis");
   const { createScope, scopeTarget } = load("@deepseek-ai/dsh-scope");
@@ -38,8 +38,12 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
       assert.throws(() => withBridgeOverride(manual, block), /conflicting/u);
     }
     assert.equal(compose(withBridgeOverride("# fixture\n...\n", block))[0].config.command, "fixture.exe");
-    const { writeSettings } = await import("../lib/settings.js");
-    assert.ok(writeSettings({ plugin: { autoCheckUpdates: false, lazyTools: true } }, home).written);
+    const profile = join(home, "profiles", "office");
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "office-profile.json"), '{"office":true}');
+    // The live profile service must take precedence over a stale launcher hint.
+    ctx.provide("profileContext", { dir: profile });
+    const network = t.mock.method(globalThis, "fetch", async () => { throw Error("offline"); });
     const { openSessionGrants } = await import("../lib/session-grants.js");
     openSessionGrants(home, assert.fail).rememberGrant("synthetic-on", true);
     const systemPrompt = load("@deepseek-ai/dsh-system-prompt").default;
@@ -71,6 +75,10 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
       assert.equal(status(undefined).code, 401);
       assert.equal(status(undefined, pill).code, 401);
       assert.equal(status(owner).body.gate.peer, "required");
+      assert.equal(status(owner).body.settings.defaults.plugin.autoCheckUpdates, false);
+      assert.equal(status(owner).body.settings.settings.plugin.autoCheckUpdates, false);
+      assert.equal(status(owner, "?view=pill&sessionId=new").body.enabled, false);
+      assert.ok(!routes.has("/dsh-plugins-plugin/featured"));
       assert.deepEqual(status(owner, pill).body, { enabled: true, scope: "session", sessionId: "synthetic-on", bridged: 0 });
       const { EventEmitter } = await import("node:events");
       const request = Object.assign(new EventEmitter(), { method: "POST" });
@@ -129,6 +137,7 @@ test("installed Host applies and releases scoped native tool restrictions", { sk
       assert.ok(ctx.tools.checkGuards({ name, agent: allowed }));
       await owner.dispose();
     }
+    assert.equal(network.mock.callCount(), 0);
     await gate.dispose();
     assert.ok(visible(denied).includes(name));
     assert.equal(ctx.tools.checkGuards({ name, agent: denied }), undefined);

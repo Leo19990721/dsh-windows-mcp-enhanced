@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.25] - 2026-12-31
+
+### Changed
+
+- Office profiles default to manual update checks. Keep saved choices and leave personal defaults unchanged. Reading settings and acknowledging the welcome no longer pin a profile default in shared settings.
+- Remove the bundled featured catalog, installation referral, promotional links and star prompt. Keep dependency and troubleshooting help.
+- Require a session's existing Computer Use grant for live desktop diagnostics. The bridge and default grant still ship off.
+
 ## [0.2.24] - 2026-12-20
 
 ### Changed

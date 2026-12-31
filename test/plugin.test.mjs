@@ -19,6 +19,8 @@
 import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -48,6 +50,26 @@ const clientSource = readFileSync(join(packageRoot, "lib", "client.js"), "utf8")
 const GRANTS_FILE = "dsh-windows-mcp.session-grants.json";
 const guiCookie = "dsh-test-session=authorized";
 const guiConnection = { browserAuth: { isAuthenticated: (request) => request.headers?.cookie === guiCookie } };
+
+// Even a synthetic session with a grant must not inspect the test machine.
+test.before(() => {
+  const originalHome = process.env.DSH_HOME;
+  const home = mkdtempSync(join(tmpdir(), "dwmc-isolated-"));
+  process.env.DSH_HOME = home;
+  const spawn = childProcess.spawn;
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw Error("offline"); };
+  childProcess.spawn = () => { throw Error("synthetic desktop probe"); };
+  syncBuiltinESMExports();
+  test.after(() => {
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    rmSync(home, { recursive: true, force: true });
+    globalThis.fetch = fetch;
+    childProcess.spawn = spawn;
+    syncBuiltinESMExports();
+  });
+});
 
 let yaml = null;
 try {
@@ -149,131 +171,6 @@ test("apply never throws, whatever the host context looks like", () => {
   }
 });
 
-test("featured-plugins integration never breaks apply() and stays wired", () => {
-  // The host half inlines the dsh-featured integration module; apply() must
-  // survive a context that lets it become the featured "owner" (effect/provide
-  // available), and the wiring must stay in place on both halves.
-  const services = new Map();
-  const effects = [];
-  apply({
-    logger: { warn() {} },
-    get: (key) => services.get(key),
-    provide: (key, value) => {
-      services.set(key, value);
-      return () => services.delete(key);
-    },
-    effect: (callback) => {
-      effects.push(callback);
-      return callback();
-    },
-    inject(_services, callback) {
-      callback({
-        tools: { register() { return () => {}; } },
-        webServer: { register() { return () => {}; } },
-      });
-    },
-  });
-  assert.ok(clientSource.includes("window.__DSH_FEATURED_INIT__(ctx)"), "the client half must call the featured init");
-  assert.ok(clientSource.includes(">>> dsh-featured inline"), "the client half must inline the featured module");
-});
-
-test("featured badges look up installed bundles only on valid requests and share one refresh", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "dwmc-badges-"));
-  writeSettings({ plugin: { autoCheckUpdates: false } }, home);
-  const previous = process.env.DSH_HOME;
-  process.env.DSH_HOME = home;
-  t.after(() => {
-    if (previous === undefined) delete process.env.DSH_HOME;
-    else process.env.DSH_HOME = previous;
-    rmSync(home, { recursive: true, force: true });
-  });
-  let now = 1000;
-  t.mock.method(Date, "now", () => now);
-  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
-  const timer = t.mock.method(globalThis, "setInterval", () => null);
-  let route, detach, mount;
-  const effect = (start) => start();
-  const listing = t.mock.fn(async () => [{ name: "one", version: "1", installed: true }, { name: "two", installed: false }]);
-  apply({
-    logger: { warn() {} }, effect, provide() { return () => {}; }, get() {},
-    inject(keys, callback) {
-      if (keys.includes("pluginManager")) {
-        mount = (listBundles) => callback({ pluginManager: { listBundles }, effect(start) { detach = start(); } });
-        mount(listing);
-      } else if (keys.includes("webServer")) {
-        callback({ effect, webServer: { register(candidate) {
-          if (candidate.path === "/dsh-plugins-plugin/featured") route = candidate;
-          return () => {};
-        } } });
-      } else if (!keys.length) callback({ effect });
-    },
-  });
-  const request = async (method = "GET", headers = {}, status = 200) => {
-    const response = fakeResponse();
-    await route.handler({ method, headers }, response);
-    assert.equal(response.status, status);
-    return JSON.parse(response.body).data?.installed;
-  };
-  await request("POST", {}, 405);
-  await request("GET", { origin: "https://other.example", host: "local.example" }, 403);
-  assert.equal(timer.mock.callCount(), 0);
-  assert.ok(!fetch.mock.calls.some(({ arguments: [url] }) => String(url).endsWith("/plugins.json")));
-  assert.equal(listing.mock.callCount(), 0);
-  assert.deepEqual(await Promise.all([request(), request()]), [{ one: "1" }, { one: "1" }]);
-  now += 29_999;
-  assert.deepEqual(await request(), { one: "1" });
-  assert.equal(listing.mock.callCount(), 1);
-  now += 1;
-  listing.mock.mockImplementationOnce(() => { throw new Error("busy"); });
-  assert.deepEqual(await request(), { one: "1" });
-  assert.equal(listing.mock.callCount(), 2);
-  now += 30_000;
-  const late = Promise.withResolvers();
-  listing.mock.mockImplementationOnce(() => late.promise);
-  const old = request();
-  await Promise.resolve();
-  assert.equal(listing.mock.callCount(), 3);
-  detach();
-  mount(async () => []);
-  assert.deepEqual(await request(), {});
-  late.resolve([{ name: "obsolete", installed: true }]);
-  assert.deepEqual(await old, {}, "a disposed service cannot overwrite the replacement's result");
-});
-
-test("the Featured tab installs the full plugin only after its button is pressed", () => {
-  // Opening the tab used to start an install on mount. A tab the user merely
-  // looks at must never install a package from the registry.
-  const { window } = loadClientBundle();
-  const registrations = [];
-  const ctx = {
-    effect(callback) {
-      const dispose = callback();
-      return typeof dispose === "function" ? dispose : () => {};
-    },
-    locale: {
-      register() { return () => {}; },
-      bind() { return (key) => key; },
-    },
-    slots: {
-      inject(_name, callback) { callback(); },
-      register(meta, component) { registrations.push({ meta, component }); return () => {}; },
-    },
-  };
-  assert.equal(typeof window.__DSH_FEATURED_INIT__, "function");
-  window.__DSH_FEATURED_INIT__(ctx);
-  const registration = registrations.find((entry) => entry.meta.name === "plugins.tab");
-  assert.ok(registration, "the featured tab must register into plugins.tab");
-
-  const installs = [];
-  const element = registration.component({ install: (input) => installs.push(input) });
-  assert.deepEqual(installs, [], "mounting the tab must not install anything");
-  const button = element.children.find((child) => child.type === "button");
-  assert.ok(button, "the tab must render an install button");
-  button.props.onClick();
-  assert.equal(installs.length, 1, "pressing the button installs the full plugin");
-  assert.equal(installs[0].spec, "dsh-featured");
-});
-
 test("default export exposes name and apply", () => {
   assert.equal(plugin.name, "dsh-windows-mcp");
   assert.equal(typeof plugin.apply, "function");
@@ -300,6 +197,7 @@ test("windows_mcp_doctor registers and produces a usable report", async () => {
   assert.equal(definition.parameters.additionalProperties, false);
 
   const output = await definition.execute({});
+  assert.match(output.report, /not measured \(Computer Use not granted\)/u);
   assert.match(output.report, /desktop probe\s+:/, "the report separates live UI Automation health from the file checks");
   assert.equal(typeof output.report, "string");
   assert.match(output.report, /dsh-windows-mcp \d+\.\d+\.\d+/);
@@ -956,6 +854,7 @@ async function sessionHarness(tag, options = {}) {
     fresh.apply({
       logger: { warn(message) { warnings.push(message); } },
       get(key) {
+        if (key === "profileContext" && options.profile) return { dir: options.profile };
         if (key === "sessions") {
           const current = resolveSessions();
           return current === null || current === undefined ? undefined : { get: (id) => current.get(id) };
@@ -1005,6 +904,73 @@ async function sessionHarness(tag, options = {}) {
 
   return { home, fresh, routes, events, restricted, registered, tools, agentFor, read, write, created, saveSettings, state, warnings };
 }
+
+test("office updates are manual on boot, local reads, welcome and unrelated edits", async (t) => {
+  // Let any preceding personal profile's mocked mirror requests settle first.
+  await new Promise(resolve => setImmediate(resolve));
+  const home = mkdtempSync(join(tmpdir(), "dwmc-office-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const profile = join(home, "profiles", "office");
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, "office-profile.json"), '\uFEFF{"office":true}');
+  const network = t.mock.method(globalThis, "fetch", async () => { throw Error("offline"); });
+  const harness = await sessionHarness("office", { home, profile });
+  const run = (name, body, auth = guiCookie) => {
+    const response = fakeResponse();
+    harness.routes.get(`/dsh-windows-mcp/${name}`).handler(fakeRequest(body ? "POST" : "GET", JSON.stringify(body), auth), response);
+    return response.status;
+  };
+  const initial = harness.read("fresh");
+  assert.equal(initial.enabled, false);
+  assert.equal(initial.settings.settings.plugin.autoCheckUpdates, false);
+  assert.equal(initial.settings.defaults.plugin.autoCheckUpdates, false);
+  assert.equal(run("settings"), 200);
+  assert.equal(run("update"), 200);
+  assert.equal(run("welcome", { seen: true }), 200);
+  const saved = harness.saveSettings({ ...initial.settings.settings.plugin, welcomeSeen: true, preferredMirror: "ustc" });
+  assert.equal(saved.write, null);
+  const file = join(home, "dsh-windows-mcp.settings.json");
+  assert.equal(JSON.parse(readFileSync(file)).plugin.autoCheckUpdates, undefined);
+  assert.equal(run("update", { action: "check" }, null), 401);
+  assert.equal(network.mock.callCount(), 0);
+  assert.equal(run("update", { action: "check" }), 202);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(network.mock.callCount() > 0, "a manual check reaches the mirror probe");
+  assert.equal(harness.read("fresh").enabled, false);
+  assert.equal(harness.saveSettings({ autoCheckUpdates: true }).settings.plugin.autoCheckUpdates, true);
+  const again = await sessionHarness("office-reopen", { home, profile });
+  assert.equal(again.read("fresh").settings.settings.plugin.autoCheckUpdates, true);
+  again.saveSettings({ lazyTools: false });
+  assert.equal(JSON.parse(readFileSync(file)).plugin.autoCheckUpdates, true);
+});
+
+test("office opt-in preserves earlier settings, personal profiles and malformed markers", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "dwmc-office-defaults-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw Error("offline"); });
+  for (const [marker, pref, check] of [
+    [null, undefined, true], ['{"office":false}', undefined, false], ['{"office":true}', undefined, false],
+    ["{", undefined, false], ["{}", undefined, false], ['{"office":"false"}', undefined, false],
+    ['{"office":true}', true, true], ['{"office":true}', "yes", false], [null, false, false],
+  ]) {
+    const home = mkdtempSync(join(root, "home-"));
+    const profile = join(home, "profiles", "test");
+    mkdirSync(profile, { recursive: true });
+    if (marker !== null) writeFileSync(join(profile, "office-profile.json"), marker);
+    const file = join(home, "dsh-windows-mcp.settings.json");
+    const original = JSON.stringify({ version: 1, plugin: { autoCheckUpdates: pref, welcomeSeen: true, preferredMirror: "nju" } });
+    writeFileSync(file, original);
+    fetch.mock.resetCalls();
+    const started = await sessionHarness("profile", { home, profile });
+    await new Promise(resolve => setImmediate(resolve));
+    const { plugin } = started.read("new").settings.settings;
+    assert.equal(plugin.autoCheckUpdates, check);
+    assert.equal(plugin.preferredMirror, "nju");
+    assert.equal(plugin.defaultGrant, false);
+    assert.equal(readFileSync(file, "utf8"), original);
+    assert.equal(fetch.mock.callCount() > 0, check);
+  }
+});
 
 test("the lightweight pill view reads live session grants and registrations without management details", async (t) => {
   const sessions = new Map([["child", { id: "child", header: { origin: "subagent", parentSession: "a&b" } }]]);
@@ -1357,13 +1323,15 @@ test("windows_mcp_doctor distinguishes a healthy bridge with Computer Use OFF an
 
     const sessionAgent = harness.agentFor("off-session");
     const offResult = await doctor.execute({}, { agent: sessionAgent });
+    assert.match(offResult.report, /not measured \(Computer Use not granted\)/u);
     assert.doesNotMatch(
       offResult.report,
       /verdict\s+: configuration looks complete/u,
       "must not claim configuration looks complete while Computer Use is OFF for this session",
     );
     assert.match(offResult.report, /verdict\s+: bridge is healthy \(2 desktop tools registered\), but Computer Use is OFF for this session/u);
-    assert.match(offResult.report, /composer.*default grant.*windows_desktop \/ mcp__windows__\*/u);
+    assert.match(offResult.report, /composer.*windows_desktop \/ mcp__windows__\*/u);
+    assert.doesNotMatch(offResult.report, /enable default grant/u);
 
     // With lazyTools OFF, the verdict points directly at `mcp__windows__*` (not `windows_desktop`).
     harness.saveSettings({ lazyTools: false });
@@ -1376,6 +1344,7 @@ test("windows_mcp_doctor distinguishes a healthy bridge with Computer Use OFF an
     // Turning Computer Use ON for this session restores the complete verdict.
     harness.write("off-session", true);
     const onResult = await doctor.execute({}, { agent: sessionAgent });
+    assert.doesNotMatch(onResult.report, /Computer Use not granted/u);
     assert.match(onResult.report, /verdict\s+: configuration looks complete/u);
 
     // When the tool runtime does not expose a listing (`inventory === null`) and
@@ -1892,6 +1861,25 @@ test("the pill re-reads the host flag instead of freezing its first render", () 
   assert.ok(clientSource.includes("busyRef.current = false;"), "every settle path clears the in-flight flag");
 });
 
+test("opening settings reads local state until the user presses Check for updates", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([url, init.method ?? "GET", init.body]);
+    return { ok: true, json: async () => ({}) };
+  });
+  const { exportsObject, elements } = loadClientBundle("zh-CN");
+  const { SettingsPage, WindowsMcpPanel, WelcomeDialog } = exportsObject.__internals;
+  assert.deepEqual(SettingsPage().children, ["正在读取本机设置…"]);
+  WindowsMcpPanel({ __embedded: true });
+  assert.deepEqual(calls, [["/dsh-windows-mcp/settings", "GET", undefined], ["/dsh-windows-mcp/state", "GET", undefined]]);
+  const check = elements.find(el => el.type === "button" && el.children[0] === "检查更新");
+  check.props.onClick();
+  assert.deepEqual(calls.at(-1), ["/dsh-windows-mcp/update", "POST", '{"action":"check"}']);
+  elements.length = 0;
+  WelcomeDialog({ onClose() {} });
+  assert.deepEqual(elements.filter(el => el.type === "button").map(el => el.children[0]), ["知道了"]);
+});
+
 test("the pill asks about its own session, never about the host", async () => {
   // The slot hands every session-scoped entry the conversation it is drawn in.
   // The pill has to use it in both directions: reading one conversation's grant
@@ -2095,11 +2083,10 @@ test("the page explains a missing uv and surfaces a refused install", () => {
   const { exportsObject } = loadClientBundle();
   const internals = exportsObject.__internals;
   assert.match(internals.UV_INSTALL_URL, /docs\.astral\.sh\/uv/u);
-  assert.match(internals.UV_INSTALL_COMMAND, /astral\.sh\/uv\/install\.ps1/u);
+  assert.doesNotMatch(clientSource, /ExecutionPolicy Bypass|install\.ps1\s*\|/u);
   assert.match(internals.copy().uvHint, /uv/u);
   assert.match(clientSource, /dependency\.uv === null/u, "the hint is tied to the dependency state");
   assert.match(clientSource, /t\.uvHint/u);
-  assert.match(clientSource, /UV_INSTALL_COMMAND/u);
   assert.match(clientSource, /function reasonOf/u, "a refused request keeps the host's reason");
   assert.match(clientSource, /body\.reason/u);
   assert.match(internals.CSS, /\.dwmc-note a\{/u);
@@ -2171,13 +2158,11 @@ test("a long field hint wraps inside its label instead of pushing the control do
   );
 });
 
-test("client bundle registers the settings page with brand links in its header", () => {
+test("client bundle registers settings and help without promotion or catalog integration", () => {
   const { exportsObject } = loadClientBundle();
   assert.equal(exportsObject.__internals.SETTINGS_SLOT, "settings.section");
   assert.equal(exportsObject.__internals.SETTINGS_NAV_ICON_SLOT, "settings.section.icon");
   assert.equal(exportsObject.__internals.SETTINGS_PATH, "/dsh-windows-mcp/settings");
-  assert.equal(exportsObject.__internals.REPO_URL, manifest.repository.url.replace(/^git\+|\.git$/gu, ""));
-  assert.equal(exportsObject.__internals.NPM_URL, "https://www.npmjs.com/package/dsh-windows-mcp");
   assert.equal(
     exportsObject.__internals.UPSTREAM_UIA_ISSUE,
     "https://github.com/CursorTouch/Windows-MCP/issues/607",
@@ -2186,11 +2171,8 @@ test("client bundle registers the settings page with brand links in its header",
   assert.ok(clientSource.includes("diagnosticsHint"), "the dependency card explains why tools can succeed and do nothing");
   assert.ok(clientSource.includes("CursorTouch/Windows-MCP#607"), "the note links the upstream report");
   assert.ok(exportsObject.__internals.CSS.includes(".dwmc-note a{"), "the note link stays readable inside settings");
-  assert.ok(clientSource.includes('brandLink("GitHub", REPO_URL)'), "the repo link became a header pill");
-  assert.ok(clientSource.includes('brandLink("npm", NPM_URL)'), "the package link sits beside it");
-  assert.ok(!clientSource.includes("starHint"), "the star nag is gone with the about card");
-  assert.ok(clientSource.includes('className: "dwmc-set__link-icon"'), "each brand pill carries its mark");
-  assert.ok(clientSource.includes("BRAND_ICON_PATHS"), "the marks are inlined: a client bundle cannot import the host's icons");
+  assert.doesNotMatch(clientSource, /__DSH_FEATURED|dsh-featured|plugins\.tab|dwmc-star|点个 Star|brandLink|npmjs\.com/u);
+  assert.doesNotMatch(readFileSync(join(packageRoot, "lib", "index.js"), "utf8"), /skillpie|dsh-plugins-plugin|featured-plugins/u);
 
   assert.ok(exportsObject.__internals.CSS.includes(".dwmc-dep{"), "the embedded panel has its own layout hook");
   assert.ok(!clientSource.includes("data-dwmc-nav-icon"), "the rail is the shell's to draw, not a DOM puppet");
@@ -2546,7 +2528,7 @@ test("the welcome dialog is a portal modal that fires on activation", () => {
   assert.ok(css.includes("backdrop-filter:blur(18px) saturate(155%)"), "the card frosted");
   assert.ok(css.includes("@keyframes dwmc-fadein"), "the scrim fades in");
   assert.ok(css.includes("@keyframes dwmc-rise"), "the card rises in");
-  assert.ok(css.includes(".dwmc-star--hero{"), "the welcome star is the prominent variant");
+  assert.ok(!css.includes(".dwmc-star"), "the welcome dialog only offers dismissal");
 
   const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
   assert.ok(source.includes('require("react-dom")'), "react-dom is tried for the portal");

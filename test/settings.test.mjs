@@ -20,6 +20,7 @@ import {
   bridgeSettingsMatch,
   bridgeSettingsOf,
   defaultSettings,
+  isOfficeProfile,
   normalizeSettings,
   readBridgeSettings,
   readSettings,
@@ -59,6 +60,20 @@ function fakeRequest(method, body) {
     },
   };
 }
+
+test("legacy Host profile hint uses presence only, even for a non-file marker", () => {
+  const before = process.env.DSH_PROFILE_DIR;
+  const profile = mkdtempSync(join(tmpdir(), "dwmc-marker-"));
+  try {
+    process.env.DSH_PROFILE_DIR = profile;
+    assert.equal(isOfficeProfile(), false);
+    mkdirSync(join(profile, "office-profile.json"));
+    assert.equal(isOfficeProfile(), true);
+  } finally {
+    if (before === undefined) delete process.env.DSH_PROFILE_DIR;
+    else process.env.DSH_PROFILE_DIR = before;
+  }
+});
 
 test("settings normalisation clamps values and names what it replaced", () => {
   const { settings, problems } = normalizeSettings({
@@ -400,7 +415,8 @@ test("mirror candidates honour a pinned mirror and keep the shipped order otherw
   assert.deepEqual(mirrorCandidates("nope").map((mirror) => mirror.id), MIRROR_CANDIDATES.map((mirror) => mirror.id));
 });
 
-test("the host registers the settings route and answers GET/POST", async () => {
+test("the host registers the settings route and answers GET/POST", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => { throw Error("offline"); });
   const home = mkdtempSync(join(tmpdir(), "dwmc-settings-route-"));
   process.env.DSH_HOME = home;
   const fresh = await import(`../lib/index.js?settings-route=${Date.now()}`);

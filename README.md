@@ -45,8 +45,6 @@ With the plugin installed and Windows-MCP reachable, these tools appear in the t
 
 Plus one tool of its own, `windows_mcp_doctor`, which explains what is wrong when the `mcp__windows__*` tools are missing.
 
-The Plugins page also gains a **Featured plugins** tab (provided by the community [dsh-featured](https://github.com/skillpie/dsh-plugins/tree/main/dsh-plugins-plugin) integration): an entry point that recommends community-featured DSH plugins and can install the full `dsh-featured` plugin in one click. This integration only provides the entry — whether a plugin appears in the featured list is decided by the [skillpie.cn](https://skillpie.cn) curation process, not by the integration itself.
-
 The **Computer Use** switch sits next to the permission control in the composer. DSH restores each session’s explicit ON or OFF choice after restarting. If neither the session nor any of its subagent ancestors has made a choice, it follows **Grant new sessions by default** under Settings → Desktop → Tool exposure. That default ships off.
 
 Turning the switch off immediately hides every `mcp__windows__*` tool from that session and denies it at dispatch. A subagent inherits the nearest explicit choice unless it has its own. A forked chat follows the global default until it makes a choice. `windows_mcp_doctor` reports the switch for **the current session**.
@@ -115,7 +113,7 @@ The page also shows the **Patch target**: the `cordis.patch.yml` a manual write 
 
 The same page manages the upstream version, so an upgrade never means reinstalling the dependency by hand:
 
-- **It checks by itself.** On boot, and whenever the page asks, the plugin probes the PyPI mirrors, takes the fastest one that answers and reads its `windows-mcp` index. The result is cached for six hours in `$DSH_HOME/dsh-windows-mcp.versions.json`, so restarts do not hammer the network.
+- **Check for updates** contacts the PyPI mirrors and caches the result for six hours. Opening Settings only reads local status. With `office-profile.json` set to `{"office":true}` in the active profile, startup checks default to off. An unreadable or malformed marker uses the same conservative default. Without a marker, startup checks default to on. A saved `plugin.autoCheckUpdates` boolean in `$DSH_HOME/dsh-windows-mcp.settings.json` takes precedence. Older versions could also save it when dismissing the welcome; review the switch if upgrading.
 - **Versions live side by side.** Every version is installed into its own tool root, `$DSH_HOME/dsh-windows-mcp/toolchain/<version>/windows-mcp`, through `UV_TOOL_DIR`. Activating a version only rewrites the bridge row (backed up, as above): no reinstall, and the previous version stays on disk.
 - **Update in one click.** **Update to vX** downloads that version from the fastest mirror that works, verifies the executable and its `dist-info`, then activates it — the panel names the running version and the mirror it came from.
 - **Roll back the same way.** **Roll back to vPrev** points the bridge back at the version the active one replaced; nothing is downloaded.
@@ -126,7 +124,7 @@ Only managed installs are used by the bridge: it stays disabled until an install
 
 The check measures all seven candidates — PyPI plus the USTC, Aliyun, Tencent Cloud, Huawei Cloud, Nanjing University and TUNA mirrors — with a 96 KiB ranged read, and ranks them by throughput. An install uses the fastest mirror that works and falls back to the next one when a mirror fails, with `UV_CONCURRENT_DOWNLOADS=4`, `UV_HTTP_RETRIES=3` and `UV_HTTP_TIMEOUT=600`, because mirrors rate-limit uv's default of eight parallel downloads (HTTP 429). A mirror that has blocked this network is ranked out instead of failing the install; the measured speed is shown per mirror in the panel.
 
-### Settings page and the star button
+### Settings page
 
 Everything above, plus a few knobs that do not belong on a plugin card, lives in **Settings → Desktop** — a new entry in the settings sidebar, next to the other plugins' pages:
 
@@ -134,7 +132,6 @@ Everything above, plus a few knobs that do not belong on a plugin card, lives in
 - **Bridge** — `toolCallTimeoutMs`, the screenshot scale, the capture backend, upstream's flash overlay, and the three tools the bridge may exclude (`App`, `PowerShell`, `FileSystem`). These are written into the bridge row of your profile's `cordis.patch.yml` (timestamped backup first), so **they apply after DSH restarts**; the page states which row is in effect.
 - **Updates** — whether the plugin checks for a newer Windows-MCP on boot, and the mirror policy: `auto` keeps the measured ranking, an explicit mirror pins it, and the official index always stays as the last resort.
 - **Tool exposure** — **Grant new sessions by default** (off by default): when checked, a conversation that has not touched the pill yet — new sessions and their subagents included — starts with the desktop granted, and the pill still overrides it per session; unchecked, a grant covers only the session it was switched on in. **Lazy tools** (on by default): the model sees a single `windows_desktop` entry instead of eighteen schemas, calls it, and from the next step the desktop tools it revealed are in the tool table. Turn it off to send every schema on every step.
-- **About** — the plugin version, the repository link, and a **Star** button that opens the project on GitHub in a new tab.
 
 Saving is atomic (`$DSH_HOME/dsh-windows-mcp.settings.json`). A value out of range is clamped to its default and reported instead of being written silently, and a change that leaves the bridge row untouched does not rewrite the patch layer at all. **Revert** restores the defaults in the form.
 
@@ -150,7 +147,7 @@ Revelation is per session, and the switch is honest both ways: with **Computer U
 
 ### The welcome dialog
 
-The first time the bundle is enabled — and on every later enable from the Plugins page — a **Welcome to the DSH desktop automation plugin** dialog is raised over the whole window: a frosted sheet on a blurred scrim that leaves the app's own DOM and mounts on `document.body`, so nothing in the page can clip or bury it. It says, in three lines, where the dependency (install, update, rollback) and the parameters live (**Settings → Desktop**), and where the **Computer Use** switch is, and it carries a prominent **Star on GitHub** button. Escape, the backdrop or *Got it* dismisses it; focus is trapped inside while it is open, and a CLI/config enable shows it once per browser instead of every time.
+The welcome shows where to find **Settings → Desktop** and the **Computer Use** switch. Dismiss it with Escape or **Got it**. Dismissing it grants no permissions. Without a session grant, `windows_mcp_doctor` only checks local configuration and tool state; it skips the live desktop probe.
 
 ## Verify
 
